@@ -34,5 +34,5 @@ When $|z| \ge 2.5$, it flags operational anomalies and compiles a weekly executi
 
 **6/6**
 Runs offline with a deterministic compiler (all numbers above). An optional Claude/OpenAI/Ollama provider can be switched on; its SQL goes through the same guard, and it is not benchmarked.
-FastAPI + Streamlit + 89 passing tests.
+FastAPI + Streamlit + 91 passing tests.
 Check it out: https://github.com/ikebude/AIMLOps-BI-Operations-Agent
