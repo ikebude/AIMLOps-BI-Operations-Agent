@@ -6,14 +6,26 @@ import os
 import secrets
 from typing import Any, Dict, List, Optional
 
-from fastapi import Depends, FastAPI, HTTPException, Query
-from fastapi.security import APIKeyHeader
+from dataclasses import dataclass
+
+from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request
+from fastapi.responses import JSONResponse
+from fastapi.security import APIKeyHeader, HTTPAuthorizationCredentials, HTTPBearer
 from pydantic import BaseModel, Field
 
+from src.bi_agent.accounts import (
+    API_KEY_PREFIX,
+    MAX_NAME_LEN,
+    MAX_PASSWORD_LEN,
+    ROLES,
+    AccountError,
+    User,
+)
 from src.bi_agent.engine import BIOperationsEngine
 from src.bi_agent.monitor import KPIAnomalyMonitor
 from src.bi_agent.seed import RetailDatabase, seed_all
 from src.bi_agent.sql_guard import MAX_SQL_CHARS
+from src.bi_agent.workspaces import get_control_plane, get_runtime
 
 app = FastAPI(
     title="BI Operations Agent API",
@@ -22,15 +34,97 @@ app = FastAPI(
 )
 
 _api_key_header = APIKeyHeader(name="X-API-Key", auto_error=False)
+_bearer = HTTPBearer(auto_error=False)
+
+
+@app.exception_handler(AccountError)
+def _account_error_handler(_: Request, exc: AccountError) -> JSONResponse:
+    return JSONResponse(status_code=exc.status, content={"detail": exc.message})
 
 
 def require_api_key(provided: Optional[str] = Depends(_api_key_header)) -> None:
-    """Fail closed: reject every request unless BI_AGENT_API_KEY is set and matches X-API-Key."""
+    """Legacy single-tenant key: fail closed unless BI_AGENT_API_KEY is set and matches X-API-Key."""
     expected = os.getenv("BI_AGENT_API_KEY", "")
     if not expected:
         raise HTTPException(status_code=503, detail="API key not configured on server")
     if not provided or not secrets.compare_digest(provided.encode(), expected.encode()):
         raise HTTPException(status_code=401, detail="Invalid or missing API key")
+
+
+def require_user(creds: Optional[HTTPAuthorizationCredentials] = Depends(_bearer)) -> User:
+    """A signed-in person: Authorization: Bearer <session token>."""
+    if creds is None or creds.scheme.lower() != "bearer":
+        raise HTTPException(status_code=401, detail="Sign in first")
+    user = get_control_plane().user_for_session(creds.credentials)
+    if user is None:
+        raise HTTPException(status_code=401, detail="Session expired or invalid")
+    return user
+
+
+def require_admin(user: User = Depends(require_user)) -> User:
+    if not user.is_admin:
+        raise HTTPException(status_code=403, detail="Platform admins only")
+    return user
+
+
+@dataclass(frozen=True)
+class DataContext:
+    """Which data a request may read: one workspace's, or the legacy shared demo data."""
+
+    workspace_id: Optional[str]
+    user: Optional[User] = None
+
+
+def require_data_access(
+    api_key: Optional[str] = Depends(_api_key_header),
+    creds: Optional[HTTPAuthorizationCredentials] = Depends(_bearer),
+    workspace_header: Optional[str] = Header(default=None, alias="X-Workspace-Id"),
+) -> DataContext:
+    """Resolve who is asking and which workspace's data they may read.
+
+    1. A workspace API key (X-API-Key starting with "bia_") reads that workspace.
+    2. A session (Authorization: Bearer) plus X-Workspace-Id reads that workspace if the
+       person is a member.
+    3. Otherwise the legacy BI_AGENT_API_KEY reads the shared demo data (fails closed).
+    """
+    if creds is not None:
+        control = get_control_plane()
+        user = require_user(creds)
+        if not workspace_header:
+            raise HTTPException(status_code=400, detail="Send X-Workspace-Id with a session")
+        workspace = control.get_workspace(workspace_header)
+        # Same answer for "no such workspace" and "not yours", so ids can't be probed.
+        if workspace is None or control.role_in(user, workspace.id) is None:
+            raise HTTPException(status_code=404, detail="Workspace not found")
+        if workspace.suspended:
+            raise HTTPException(status_code=403, detail="Workspace suspended")
+        return DataContext(workspace_id=workspace.id, user=user)
+    if api_key and api_key.startswith(API_KEY_PREFIX):
+        control = get_control_plane()
+        workspace_id = control.workspace_for_api_key(api_key)
+        if workspace_id is None:
+            raise HTTPException(status_code=401, detail="Invalid or missing API key")
+        workspace = control.get_workspace(workspace_id)
+        if workspace is None:
+            raise HTTPException(status_code=401, detail="Invalid or missing API key")
+        if workspace.suspended:
+            raise HTTPException(status_code=403, detail="Workspace suspended")
+        return DataContext(workspace_id=workspace_id)
+    require_api_key(api_key)
+    return DataContext(workspace_id=None)
+
+
+def _member_role(user: User, workspace_id: str) -> str:
+    control = get_control_plane()
+    role = control.role_in(user, workspace_id) if control.get_workspace(workspace_id) else None
+    if role is None:
+        raise HTTPException(status_code=404, detail="Workspace not found")
+    return role
+
+
+def require_owner(workspace_id: str, user: User) -> None:
+    if _member_role(user, workspace_id) != "owner":
+        raise HTTPException(status_code=403, detail="Only a workspace owner can do this")
 
 
 _db: Optional[RetailDatabase] = None
@@ -46,6 +140,12 @@ def _get_components() -> tuple[RetailDatabase, BIOperationsEngine, KPIAnomalyMon
         _engine = BIOperationsEngine(db=_db)
         _monitor = KPIAnomalyMonitor(db=_db)
     return _db, _engine, _monitor  # type: ignore[return-value]
+
+
+def _components_for(ctx: DataContext) -> tuple[RetailDatabase, BIOperationsEngine, KPIAnomalyMonitor]:
+    if ctx.workspace_id is None:
+        return _get_components()
+    return get_runtime().components(ctx.workspace_id)
 
 
 class AskRequest(BaseModel):
@@ -84,20 +184,21 @@ def health_check() -> Dict[str, Any]:
     }
 
 
-@app.post("/v1/ask", response_model=AskResponse, dependencies=[Depends(require_api_key)])
-def ask_question(payload: AskRequest) -> Dict[str, Any]:
+@app.post("/v1/ask", response_model=AskResponse)
+def ask_question(payload: AskRequest, ctx: DataContext = Depends(require_data_access)) -> Dict[str, Any]:
     if not payload.question or not payload.question.strip():
         raise HTTPException(status_code=400, detail="Question must not be empty.")
-    _, engine, _ = _get_components()
+    _, engine, _ = _components_for(ctx)
     return engine.ask(payload.question)
 
 
-@app.get("/v1/kpis/anomalies", dependencies=[Depends(require_api_key)])
+@app.get("/v1/kpis/anomalies")
 def get_kpi_anomalies(
     z_threshold: float = Query(2.5, ge=1.5, le=10.0),
     lookback_days: int = Query(10, ge=1, le=28),
+    ctx: DataContext = Depends(require_data_access),
 ) -> Dict[str, Any]:
-    db, _, _ = _get_components()
+    db, _, _ = _components_for(ctx)
     mon = KPIAnomalyMonitor(db=db, window_days=28, z_threshold=z_threshold)
     anomalies = mon.detect_anomalies(lookback_alert_days=lookback_days)
     return {
@@ -109,7 +210,159 @@ def get_kpi_anomalies(
     }
 
 
-@app.get("/v1/digest/weekly", dependencies=[Depends(require_api_key)])
-def get_weekly_digest() -> Dict[str, Any]:
-    _, _, monitor = _get_components()
+@app.get("/v1/digest/weekly")
+def get_weekly_digest(ctx: DataContext = Depends(require_data_access)) -> Dict[str, Any]:
+    _, _, monitor = _components_for(ctx)
     return monitor.generate_weekly_digest()
+
+
+# ---- Accounts, workspaces, members, API keys -------------------------------------------
+
+
+class SignupRequest(BaseModel):
+    email: str = Field(..., max_length=254)
+    password: str = Field(..., max_length=MAX_PASSWORD_LEN)
+    workspace_name: str = Field(..., max_length=MAX_NAME_LEN * 2)
+
+
+class LoginRequest(BaseModel):
+    email: str = Field(..., max_length=254)
+    password: str = Field(..., max_length=MAX_PASSWORD_LEN)
+
+
+class WorkspaceCreate(BaseModel):
+    name: str = Field(..., max_length=MAX_NAME_LEN * 2)
+
+
+class MemberAdd(BaseModel):
+    email: str = Field(..., max_length=254)
+    role: str = Field(..., description="owner or analyst")
+
+
+class ApiKeyCreate(BaseModel):
+    name: str = Field(..., max_length=MAX_NAME_LEN * 2)
+
+
+class SuspendRequest(BaseModel):
+    suspended: bool
+
+
+def _user_out(user: User) -> Dict[str, Any]:
+    return {"id": user.id, "email": user.email, "is_admin": user.is_admin}
+
+
+def _signup_open() -> bool:
+    return os.getenv("BI_AGENT_ALLOW_SIGNUP", "1").strip().lower() not in {"0", "false", "no"}
+
+
+@app.post("/v1/auth/signup", status_code=201)
+def signup(payload: SignupRequest) -> Dict[str, Any]:
+    if not _signup_open():
+        raise HTTPException(status_code=403, detail="Sign-up is closed on this server")
+    control = get_control_plane()
+    user, workspace = control.signup(payload.email, payload.password, payload.workspace_name)
+    token = control.create_session(user)
+    return {
+        "token": token,
+        "user": _user_out(user),
+        "workspace": {"id": workspace.id, "name": workspace.name, "role": "owner"},
+    }
+
+
+@app.post("/v1/auth/login")
+def login(payload: LoginRequest) -> Dict[str, Any]:
+    control = get_control_plane()
+    user = control.authenticate(payload.email, payload.password)
+    token = control.create_session(user)
+    return {"token": token, "user": _user_out(user), "workspaces": control.workspaces_for(user)}
+
+
+@app.post("/v1/auth/logout", status_code=204)
+def logout(creds: Optional[HTTPAuthorizationCredentials] = Depends(_bearer)) -> None:
+    require_user(creds)
+    get_control_plane().revoke_session(creds.credentials)  # type: ignore[union-attr]
+
+
+@app.get("/v1/me")
+def me(user: User = Depends(require_user)) -> Dict[str, Any]:
+    return {"user": _user_out(user), "workspaces": get_control_plane().workspaces_for(user)}
+
+
+@app.post("/v1/workspaces", status_code=201)
+def create_workspace(payload: WorkspaceCreate, user: User = Depends(require_user)) -> Dict[str, Any]:
+    ws = get_control_plane().create_workspace(user, payload.name)
+    return {"id": ws.id, "name": ws.name, "role": "owner"}
+
+
+@app.get("/v1/workspaces/{workspace_id}/members")
+def list_members(workspace_id: str, user: User = Depends(require_user)) -> Dict[str, Any]:
+    _member_role(user, workspace_id)
+    return {"members": get_control_plane().members(workspace_id)}
+
+
+@app.post("/v1/workspaces/{workspace_id}/members", status_code=201)
+def add_member(workspace_id: str, payload: MemberAdd, user: User = Depends(require_user)) -> Dict[str, Any]:
+    require_owner(workspace_id, user)
+    if payload.role not in ROLES:
+        raise HTTPException(status_code=422, detail=f"Role must be one of: {', '.join(ROLES)}")
+    return get_control_plane().add_member(user, workspace_id, payload.email, payload.role)
+
+
+@app.delete("/v1/workspaces/{workspace_id}/members/{member_id}", status_code=204)
+def remove_member(workspace_id: str, member_id: int, user: User = Depends(require_user)) -> None:
+    # Owners remove anyone; anyone may remove themselves (leave the workspace).
+    if member_id != user.id:
+        require_owner(workspace_id, user)
+    else:
+        _member_role(user, workspace_id)
+    get_control_plane().remove_member(user, workspace_id, member_id)
+
+
+@app.get("/v1/workspaces/{workspace_id}/api-keys")
+def list_api_keys(workspace_id: str, user: User = Depends(require_user)) -> Dict[str, Any]:
+    require_owner(workspace_id, user)
+    return {"api_keys": get_control_plane().list_api_keys(workspace_id)}
+
+
+@app.post("/v1/workspaces/{workspace_id}/api-keys", status_code=201)
+def create_api_key(workspace_id: str, payload: ApiKeyCreate, user: User = Depends(require_user)) -> Dict[str, Any]:
+    require_owner(workspace_id, user)
+    created = get_control_plane().create_api_key(user, workspace_id, payload.name)
+    created["note"] = "Copy this key now. It is stored only as a hash and cannot be shown again."
+    return created
+
+
+@app.delete("/v1/workspaces/{workspace_id}/api-keys/{key_id}", status_code=204)
+def revoke_api_key(workspace_id: str, key_id: int, user: User = Depends(require_user)) -> None:
+    require_owner(workspace_id, user)
+    get_control_plane().revoke_api_key(user, workspace_id, key_id)
+
+
+@app.get("/v1/workspaces/{workspace_id}/audit")
+def workspace_audit(workspace_id: str, user: User = Depends(require_user)) -> Dict[str, Any]:
+    require_owner(workspace_id, user)
+    return {"entries": get_control_plane().audit_entries(workspace_id=workspace_id)}
+
+
+# ---- Platform admin ---------------------------------------------------------------------
+
+
+@app.get("/v1/admin/workspaces")
+def admin_workspaces(_: User = Depends(require_admin)) -> Dict[str, Any]:
+    return {"workspaces": get_control_plane().admin_list_workspaces()}
+
+
+@app.get("/v1/admin/users")
+def admin_users(_: User = Depends(require_admin)) -> Dict[str, Any]:
+    return {"users": get_control_plane().admin_list_users()}
+
+
+@app.post("/v1/admin/workspaces/{workspace_id}/suspend")
+def admin_suspend(workspace_id: str, payload: SuspendRequest, admin: User = Depends(require_admin)) -> Dict[str, Any]:
+    get_control_plane().set_suspended(admin, workspace_id, payload.suspended)
+    return {"id": workspace_id, "suspended": payload.suspended}
+
+
+@app.get("/v1/admin/audit")
+def admin_audit(_: User = Depends(require_admin)) -> Dict[str, Any]:
+    return {"entries": get_control_plane().audit_entries()}

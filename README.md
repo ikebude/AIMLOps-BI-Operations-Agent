@@ -113,6 +113,12 @@ Latency is machine-dependent; the figures above were measured on the run that pr
 
 ---
 
+## Accounts and workspaces
+
+The API now has sign-up, sign-in, workspaces with their own database, owner and analyst roles, workspace API keys and a platform admin console. See [`docs/ACCOUNTS.md`](docs/ACCOUNTS.md).
+
+---
+
 ## How to Run
 
 ```bash

@@ -1,0 +1,519 @@
+"""Accounts, workspaces, roles, sessions and API keys: the SaaS control plane.
+
+Everything here lives in one SQLite file (``control.db``), kept apart from every
+workspace's business data. Each workspace gets its own data file, so one customer's
+questions can never read another customer's tables.
+
+Security choices:
+- Passwords are hashed with scrypt from the standard library (no extra dependency).
+- Session tokens and API keys are random, shown once, and stored only as SHA-256 hashes.
+- Login failures are throttled per email (in-process; move to Redis before running
+  several API processes).
+"""
+
+from __future__ import annotations
+
+import hashlib
+import hmac
+import os
+import re
+import secrets
+import sqlite3
+import threading
+import time
+from contextlib import contextmanager
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Callable, Dict, Iterator, List, Optional
+
+ROLES = ("owner", "analyst")
+SESSION_TTL_SECONDS = int(os.getenv("BI_AGENT_SESSION_TTL_SECONDS", str(7 * 24 * 3600)))
+API_KEY_PREFIX = "bia_"
+MIN_PASSWORD_LEN = 10
+MAX_PASSWORD_LEN = 256
+MAX_NAME_LEN = 80
+LOGIN_MAX_FAILURES = 5
+LOGIN_WINDOW_SECONDS = 15 * 60
+
+_EMAIL_RE = re.compile(r"^[^@\s]{1,64}@[^@\s]{1,190}\.[A-Za-z]{2,63}$")
+_WORKSPACE_ID_RE = re.compile(r"^ws_[0-9a-f]{16}$")
+
+# scrypt cost: n=2**14, r=8, p=1 uses about 16 MB per hash and ~50 ms on a small VM.
+_SCRYPT_N, _SCRYPT_R, _SCRYPT_P = 2**14, 8, 1
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS users (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    email TEXT NOT NULL UNIQUE,
+    password_hash TEXT NOT NULL,
+    is_admin INTEGER NOT NULL DEFAULT 0,
+    created_at REAL NOT NULL
+);
+CREATE TABLE IF NOT EXISTS workspaces (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    suspended INTEGER NOT NULL DEFAULT 0,
+    created_at REAL NOT NULL
+);
+CREATE TABLE IF NOT EXISTS memberships (
+    user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    workspace_id TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+    role TEXT NOT NULL CHECK (role IN ('owner', 'analyst')),
+    created_at REAL NOT NULL,
+    PRIMARY KEY (user_id, workspace_id)
+);
+CREATE TABLE IF NOT EXISTS sessions (
+    token_hash TEXT PRIMARY KEY,
+    user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    expires_at REAL NOT NULL,
+    created_at REAL NOT NULL
+);
+CREATE TABLE IF NOT EXISTS api_keys (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    workspace_id TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+    name TEXT NOT NULL,
+    key_hash TEXT NOT NULL UNIQUE,
+    key_prefix TEXT NOT NULL,
+    created_by INTEGER REFERENCES users(id) ON DELETE SET NULL,
+    created_at REAL NOT NULL,
+    revoked_at REAL
+);
+CREATE TABLE IF NOT EXISTS audit_log (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    at REAL NOT NULL,
+    actor_user_id INTEGER,
+    workspace_id TEXT,
+    action TEXT NOT NULL,
+    detail TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_sessions_user ON sessions(user_id);
+CREATE INDEX IF NOT EXISTS idx_memberships_ws ON memberships(workspace_id);
+CREATE INDEX IF NOT EXISTS idx_audit_ws ON audit_log(workspace_id, at);
+"""
+
+
+class AccountError(Exception):
+    """A request the control plane refuses. ``status`` maps to an HTTP status code."""
+
+    def __init__(self, message: str, status: int = 400) -> None:
+        super().__init__(message)
+        self.message = message
+        self.status = status
+
+
+@dataclass(frozen=True)
+class User:
+    id: int
+    email: str
+    is_admin: bool
+
+
+@dataclass(frozen=True)
+class Workspace:
+    id: str
+    name: str
+    suspended: bool
+
+
+def _sha256(raw: str) -> str:
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()
+
+
+def hash_password(password: str) -> str:
+    salt = secrets.token_bytes(16)
+    digest = hashlib.scrypt(
+        password.encode("utf-8"), salt=salt, n=_SCRYPT_N, r=_SCRYPT_R, p=_SCRYPT_P, dklen=32
+    )
+    return f"scrypt${_SCRYPT_N}${_SCRYPT_R}${_SCRYPT_P}${salt.hex()}${digest.hex()}"
+
+
+def verify_password(password: str, stored: str) -> bool:
+    try:
+        scheme, n, r, p, salt_hex, hash_hex = stored.split("$")
+        if scheme != "scrypt":
+            return False
+        digest = hashlib.scrypt(
+            password.encode("utf-8"),
+            salt=bytes.fromhex(salt_hex),
+            n=int(n),
+            r=int(r),
+            p=int(p),
+            dklen=len(hash_hex) // 2,
+        )
+    except (ValueError, TypeError):
+        return False
+    return hmac.compare_digest(digest.hex(), hash_hex)
+
+
+# Used when an email is unknown, so a failed login takes as long as a wrong password.
+_DUMMY_HASH = hash_password(secrets.token_urlsafe(16))
+
+
+def normalise_email(email: str) -> str:
+    cleaned = (email or "").strip().lower()
+    if not _EMAIL_RE.match(cleaned):
+        raise AccountError("Enter a valid email address.", 422)
+    return cleaned
+
+
+def _check_password(password: str) -> None:
+    if not isinstance(password, str) or not (MIN_PASSWORD_LEN <= len(password) <= MAX_PASSWORD_LEN):
+        raise AccountError(
+            f"Password must be {MIN_PASSWORD_LEN} to {MAX_PASSWORD_LEN} characters.", 422
+        )
+
+
+def _clean_name(name: str, what: str) -> str:
+    cleaned = " ".join((name or "").split())
+    if not (1 <= len(cleaned) <= MAX_NAME_LEN):
+        raise AccountError(f"{what} must be 1 to {MAX_NAME_LEN} characters.", 422)
+    return cleaned
+
+
+def is_valid_workspace_id(workspace_id: str) -> bool:
+    return bool(_WORKSPACE_ID_RE.match(workspace_id or ""))
+
+
+def _admin_emails() -> set[str]:
+    raw = os.getenv("BI_AGENT_ADMIN_EMAILS", "")
+    return {e.strip().lower() for e in raw.split(",") if e.strip()}
+
+
+class LoginThrottle:
+    """Counts recent failed logins per email; blocks after LOGIN_MAX_FAILURES in the window."""
+
+    def __init__(self) -> None:
+        self._failures: Dict[str, List[float]] = {}
+        self._lock = threading.Lock()
+
+    def _recent(self, key: str, now: float) -> List[float]:
+        kept = [t for t in self._failures.get(key, []) if now - t < LOGIN_WINDOW_SECONDS]
+        if kept:
+            self._failures[key] = kept
+        else:
+            self._failures.pop(key, None)
+        return kept
+
+    def is_blocked(self, key: str) -> bool:
+        with self._lock:
+            return len(self._recent(key, time.time())) >= LOGIN_MAX_FAILURES
+
+    def record_failure(self, key: str) -> None:
+        with self._lock:
+            now = time.time()
+            self._recent(key, now)
+            self._failures.setdefault(key, []).append(now)
+
+    def reset(self, key: str) -> None:
+        with self._lock:
+            self._failures.pop(key, None)
+
+
+class ControlPlane:
+    """Users, workspaces, memberships, sessions, API keys and the audit log."""
+
+    def __init__(
+        self,
+        db_path: Path,
+        provision_workspace: Optional[Callable[[str], None]] = None,
+    ) -> None:
+        self.db_path = Path(db_path)
+        self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        self._provision = provision_workspace
+        self.throttle = LoginThrottle()
+        with self._conn() as conn:
+            conn.executescript(SCHEMA)
+
+    @contextmanager
+    def _conn(self) -> Iterator[sqlite3.Connection]:
+        conn = sqlite3.connect(self.db_path, timeout=10.0)
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA foreign_keys = ON")
+        try:
+            yield conn
+            conn.commit()
+        except Exception:
+            conn.rollback()
+            raise
+        finally:
+            conn.close()
+
+    # ---- audit ---------------------------------------------------------------------------
+    @staticmethod
+    def _audit(
+        conn: sqlite3.Connection,
+        action: str,
+        actor_user_id: Optional[int] = None,
+        workspace_id: Optional[str] = None,
+        detail: Optional[str] = None,
+    ) -> None:
+        conn.execute(
+            "INSERT INTO audit_log (at, actor_user_id, workspace_id, action, detail) VALUES (?, ?, ?, ?, ?)",
+            (time.time(), actor_user_id, workspace_id, action, detail),
+        )
+
+    def audit_entries(self, workspace_id: Optional[str] = None, limit: int = 200) -> List[Dict[str, Any]]:
+        sql = "SELECT at, actor_user_id, workspace_id, action, detail FROM audit_log"
+        params: tuple = ()
+        if workspace_id:
+            sql += " WHERE workspace_id = ?"
+            params = (workspace_id,)
+        sql += " ORDER BY id DESC LIMIT ?"
+        with self._conn() as conn:
+            return [dict(r) for r in conn.execute(sql, params + (int(limit),))]
+
+    # ---- users and sessions --------------------------------------------------------------
+    def signup(self, email: str, password: str, workspace_name: str) -> tuple[User, Workspace]:
+        email = normalise_email(email)
+        _check_password(password)
+        ws_name = _clean_name(workspace_name, "Workspace name")
+        pw_hash = hash_password(password)
+        is_admin = 1 if email in _admin_emails() else 0
+        with self._conn() as conn:
+            if conn.execute("SELECT 1 FROM users WHERE email = ?", (email,)).fetchone():
+                raise AccountError("An account with this email already exists.", 409)
+            cur = conn.execute(
+                "INSERT INTO users (email, password_hash, is_admin, created_at) VALUES (?, ?, ?, ?)",
+                (email, pw_hash, is_admin, time.time()),
+            )
+            user_id = int(cur.lastrowid)
+            self._audit(conn, "user.signup", actor_user_id=user_id)
+        user = User(id=user_id, email=email, is_admin=bool(is_admin))
+        workspace = self.create_workspace(user, ws_name)
+        return user, workspace
+
+    def authenticate(self, email: str, password: str) -> User:
+        try:
+            email = normalise_email(email)
+        except AccountError:
+            verify_password(password or "", _DUMMY_HASH)
+            raise AccountError("Email or password is wrong.", 401)
+        if self.throttle.is_blocked(email):
+            raise AccountError("Too many failed sign-ins. Try again in 15 minutes.", 429)
+        with self._conn() as conn:
+            row = conn.execute(
+                "SELECT id, email, password_hash, is_admin FROM users WHERE email = ?", (email,)
+            ).fetchone()
+        if row is None:
+            verify_password(password or "", _DUMMY_HASH)
+            self.throttle.record_failure(email)
+            raise AccountError("Email or password is wrong.", 401)
+        if not verify_password(password or "", row["password_hash"]):
+            self.throttle.record_failure(email)
+            with self._conn() as conn:
+                self._audit(conn, "user.login_failed", actor_user_id=int(row["id"]))
+            raise AccountError("Email or password is wrong.", 401)
+        self.throttle.reset(email)
+        is_admin = bool(row["is_admin"]) or email in _admin_emails()
+        if is_admin and not row["is_admin"]:
+            with self._conn() as conn:
+                conn.execute("UPDATE users SET is_admin = 1 WHERE id = ?", (row["id"],))
+        return User(id=int(row["id"]), email=row["email"], is_admin=is_admin)
+
+    def create_session(self, user: User) -> str:
+        token = secrets.token_urlsafe(32)
+        now = time.time()
+        with self._conn() as conn:
+            conn.execute("DELETE FROM sessions WHERE expires_at < ?", (now,))
+            conn.execute(
+                "INSERT INTO sessions (token_hash, user_id, expires_at, created_at) VALUES (?, ?, ?, ?)",
+                (_sha256(token), user.id, now + SESSION_TTL_SECONDS, now),
+            )
+            self._audit(conn, "user.login", actor_user_id=user.id)
+        return token
+
+    def user_for_session(self, token: str) -> Optional[User]:
+        if not token:
+            return None
+        with self._conn() as conn:
+            row = conn.execute(
+                "SELECT u.id, u.email, u.is_admin, s.expires_at FROM sessions s "
+                "JOIN users u ON u.id = s.user_id WHERE s.token_hash = ?",
+                (_sha256(token),),
+            ).fetchone()
+        if row is None or row["expires_at"] < time.time():
+            return None
+        return User(id=int(row["id"]), email=row["email"], is_admin=bool(row["is_admin"]))
+
+    def revoke_session(self, token: str) -> None:
+        with self._conn() as conn:
+            conn.execute("DELETE FROM sessions WHERE token_hash = ?", (_sha256(token),))
+
+    def _user_by_email(self, conn: sqlite3.Connection, email: str) -> Optional[sqlite3.Row]:
+        return conn.execute("SELECT id, email, is_admin FROM users WHERE email = ?", (email,)).fetchone()
+
+    # ---- workspaces and memberships ------------------------------------------------------
+    def create_workspace(self, owner: User, name: str) -> Workspace:
+        ws_name = _clean_name(name, "Workspace name")
+        workspace_id = "ws_" + secrets.token_hex(8)
+        if self._provision is not None:
+            # Provision the data file first: a workspace never exists without its own data.
+            self._provision(workspace_id)
+        with self._conn() as conn:
+            now = time.time()
+            conn.execute(
+                "INSERT INTO workspaces (id, name, suspended, created_at) VALUES (?, ?, 0, ?)",
+                (workspace_id, ws_name, now),
+            )
+            conn.execute(
+                "INSERT INTO memberships (user_id, workspace_id, role, created_at) VALUES (?, ?, 'owner', ?)",
+                (owner.id, workspace_id, now),
+            )
+            self._audit(conn, "workspace.create", owner.id, workspace_id, ws_name)
+        return Workspace(id=workspace_id, name=ws_name, suspended=False)
+
+    def get_workspace(self, workspace_id: str) -> Optional[Workspace]:
+        if not is_valid_workspace_id(workspace_id):
+            return None
+        with self._conn() as conn:
+            row = conn.execute(
+                "SELECT id, name, suspended FROM workspaces WHERE id = ?", (workspace_id,)
+            ).fetchone()
+        if row is None:
+            return None
+        return Workspace(id=row["id"], name=row["name"], suspended=bool(row["suspended"]))
+
+    def role_in(self, user: User, workspace_id: str) -> Optional[str]:
+        with self._conn() as conn:
+            row = conn.execute(
+                "SELECT role FROM memberships WHERE user_id = ? AND workspace_id = ?",
+                (user.id, workspace_id),
+            ).fetchone()
+        return row["role"] if row else None
+
+    def workspaces_for(self, user: User) -> List[Dict[str, Any]]:
+        with self._conn() as conn:
+            rows = conn.execute(
+                "SELECT w.id, w.name, w.suspended, m.role FROM memberships m "
+                "JOIN workspaces w ON w.id = m.workspace_id WHERE m.user_id = ? ORDER BY w.created_at",
+                (user.id,),
+            ).fetchall()
+        return [
+            {"id": r["id"], "name": r["name"], "suspended": bool(r["suspended"]), "role": r["role"]}
+            for r in rows
+        ]
+
+    def members(self, workspace_id: str) -> List[Dict[str, Any]]:
+        with self._conn() as conn:
+            rows = conn.execute(
+                "SELECT u.id, u.email, m.role, m.created_at FROM memberships m "
+                "JOIN users u ON u.id = m.user_id WHERE m.workspace_id = ? ORDER BY m.created_at",
+                (workspace_id,),
+            ).fetchall()
+        return [dict(r) for r in rows]
+
+    def add_member(self, actor: User, workspace_id: str, email: str, role: str) -> Dict[str, Any]:
+        if role not in ROLES:
+            raise AccountError(f"Role must be one of: {', '.join(ROLES)}.", 422)
+        email = normalise_email(email)
+        with self._conn() as conn:
+            row = self._user_by_email(conn, email)
+            if row is None:
+                # Email invitations arrive with the email stage; until then the person signs up first.
+                raise AccountError("No account uses that email yet. Ask them to sign up first.", 404)
+            conn.execute(
+                "INSERT INTO memberships (user_id, workspace_id, role, created_at) VALUES (?, ?, ?, ?) "
+                "ON CONFLICT(user_id, workspace_id) DO UPDATE SET role = excluded.role",
+                (row["id"], workspace_id, role, time.time()),
+            )
+            self._ensure_an_owner(conn, workspace_id)
+            self._audit(conn, "member.add", actor.id, workspace_id, f"user {row['id']} as {role}")
+        return {"id": int(row["id"]), "email": row["email"], "role": role}
+
+    def remove_member(self, actor: User, workspace_id: str, user_id: int) -> None:
+        with self._conn() as conn:
+            cur = conn.execute(
+                "DELETE FROM memberships WHERE workspace_id = ? AND user_id = ?",
+                (workspace_id, int(user_id)),
+            )
+            if cur.rowcount == 0:
+                raise AccountError("That person is not a member of this workspace.", 404)
+            self._ensure_an_owner(conn, workspace_id)
+            self._audit(conn, "member.remove", actor.id, workspace_id, f"user {int(user_id)}")
+
+    @staticmethod
+    def _ensure_an_owner(conn: sqlite3.Connection, workspace_id: str) -> None:
+        owners = conn.execute(
+            "SELECT COUNT(*) FROM memberships WHERE workspace_id = ? AND role = 'owner'",
+            (workspace_id,),
+        ).fetchone()[0]
+        if owners == 0:
+            # Raising inside the transaction rolls the change back.
+            raise AccountError("A workspace must keep at least one owner.", 409)
+
+    # ---- API keys ------------------------------------------------------------------------
+    def create_api_key(self, actor: User, workspace_id: str, name: str) -> Dict[str, Any]:
+        key_name = _clean_name(name, "Key name")
+        raw = API_KEY_PREFIX + secrets.token_urlsafe(32)
+        with self._conn() as conn:
+            cur = conn.execute(
+                "INSERT INTO api_keys (workspace_id, name, key_hash, key_prefix, created_by, created_at) "
+                "VALUES (?, ?, ?, ?, ?, ?)",
+                (workspace_id, key_name, _sha256(raw), raw[:10], actor.id, time.time()),
+            )
+            key_id = int(cur.lastrowid)
+            self._audit(conn, "api_key.create", actor.id, workspace_id, f"key {key_id}")
+        return {"id": key_id, "name": key_name, "key": raw, "prefix": raw[:10]}
+
+    def list_api_keys(self, workspace_id: str) -> List[Dict[str, Any]]:
+        with self._conn() as conn:
+            rows = conn.execute(
+                "SELECT id, name, key_prefix AS prefix, created_at, revoked_at FROM api_keys "
+                "WHERE workspace_id = ? ORDER BY id",
+                (workspace_id,),
+            ).fetchall()
+        return [dict(r) for r in rows]
+
+    def revoke_api_key(self, actor: User, workspace_id: str, key_id: int) -> None:
+        with self._conn() as conn:
+            cur = conn.execute(
+                "UPDATE api_keys SET revoked_at = ? WHERE id = ? AND workspace_id = ? AND revoked_at IS NULL",
+                (time.time(), int(key_id), workspace_id),
+            )
+            if cur.rowcount == 0:
+                raise AccountError("No active key with that id in this workspace.", 404)
+            self._audit(conn, "api_key.revoke", actor.id, workspace_id, f"key {int(key_id)}")
+
+    def workspace_for_api_key(self, raw: str) -> Optional[str]:
+        if not raw or not raw.startswith(API_KEY_PREFIX):
+            return None
+        with self._conn() as conn:
+            row = conn.execute(
+                "SELECT workspace_id FROM api_keys WHERE key_hash = ? AND revoked_at IS NULL",
+                (_sha256(raw),),
+            ).fetchone()
+        return row["workspace_id"] if row else None
+
+    # ---- platform admin ------------------------------------------------------------------
+    def admin_list_workspaces(self) -> List[Dict[str, Any]]:
+        with self._conn() as conn:
+            rows = conn.execute(
+                "SELECT w.id, w.name, w.suspended, w.created_at, "
+                "(SELECT COUNT(*) FROM memberships m WHERE m.workspace_id = w.id) AS members, "
+                "(SELECT COUNT(*) FROM api_keys k WHERE k.workspace_id = w.id AND k.revoked_at IS NULL) AS active_keys "
+                "FROM workspaces w ORDER BY w.created_at"
+            ).fetchall()
+        return [dict(r, suspended=bool(r["suspended"])) for r in rows]
+
+    def admin_list_users(self) -> List[Dict[str, Any]]:
+        with self._conn() as conn:
+            rows = conn.execute(
+                "SELECT u.id, u.email, u.is_admin, u.created_at, "
+                "(SELECT COUNT(*) FROM memberships m WHERE m.user_id = u.id) AS workspaces "
+                "FROM users u ORDER BY u.created_at"
+            ).fetchall()
+        return [dict(r, is_admin=bool(r["is_admin"])) for r in rows]
+
+    def set_suspended(self, actor: User, workspace_id: str, suspended: bool) -> None:
+        with self._conn() as conn:
+            cur = conn.execute(
+                "UPDATE workspaces SET suspended = ? WHERE id = ?", (1 if suspended else 0, workspace_id)
+            )
+            if cur.rowcount == 0:
+                raise AccountError("No workspace with that id.", 404)
+            self._audit(
+                conn,
+                "workspace.suspend" if suspended else "workspace.unsuspend",
+                actor.id,
+                workspace_id,
+            )
