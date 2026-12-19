@@ -1,7 +1,10 @@
 HOST ?= 127.0.0.1
 PORT ?= 8000
 
-.PHONY: seed evaluate test api app demo
+.PHONY: install seed evaluate test api app demo
+
+install:
+	pip install -r requirements.txt -c constraints.txt
 
 seed:
 	python -m src.bi_agent.seed

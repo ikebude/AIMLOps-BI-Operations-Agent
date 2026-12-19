@@ -953,7 +953,9 @@ def run_evaluation(seed: int = 42, output_root: Optional[Path] = None) -> Dict[s
         if matched:
             domain_counters[domain]["correct"] += 1
         else:
-            if not resp["safe"]:
+            if resp.get("status") == "error":
+                reason = f"Query could not run: {resp['guard_reason']}"
+            elif not resp["safe"]:
                 reason = f"Blocked by guard: {resp['guard_reason']}"
             else:
                 reason = (

@@ -839,7 +839,7 @@ class BIOperationsEngine:
             if self.provider == "anthropic" and os.getenv("ANTHROPIC_API_KEY"):
                 req_body = json.dumps(
                     {
-                        "model": os.getenv("ANTHROPIC_MODEL", "claude-3-5-haiku-latest"),
+                        "model": os.getenv("ANTHROPIC_MODEL", "claude-haiku-5-5"),
                         "max_tokens": 400,
                         "system": system_prompt,
                         "messages": [{"role": "user", "content": question}],
@@ -926,7 +926,11 @@ class BIOperationsEngine:
         rows: List[Dict[str, Any]],
         safe: bool,
         reason: Optional[str],
+        status: str = "ok",
     ) -> str:
+        if status == "error":
+            # The guard accepted the SQL; the database (or a resource limit) stopped it.
+            return f"The SQL passed the read-only guard but could not run: {reason}"
         if not safe:
             return f"Blocked by SQLGuard: {reason}"
         if not rows:
@@ -961,6 +965,7 @@ class BIOperationsEngine:
                 "chart_spec": {"type": "none", "x": None, "y": None},
                 "latency_ms": round((time.perf_counter() - t0) * 1000.0, 3),
                 "safe": True,
+                "status": "not_understood",
                 "understood": False,
                 "guard_reason": None,
                 "provider": used_provider,
@@ -969,6 +974,7 @@ class BIOperationsEngine:
 
         guard_res = self.guard.validate(candidate_sql)
         reject_reason = guard_res.reason if not guard_res.safe else None
+        status = "blocked" if not guard_res.safe else "ok"
         columns: List[str] = []
         rows: List[Dict[str, Any]] = []
         if guard_res.safe:
@@ -977,6 +983,7 @@ class BIOperationsEngine:
                 columns, rows = self.db.execute_query(sanitized_sql)
             except sqlite3.Error as exc:
                 reject_reason = f"Query execution failed: {exc}"
+                status = "error"
         if reject_reason is not None:
             latency_ms = round((time.perf_counter() - t0) * 1000.0, 3)
             return {
@@ -985,11 +992,12 @@ class BIOperationsEngine:
                 "rows": [],
                 "columns": [],
                 "summary_text": self._build_summary_text(
-                    question, [], [], safe=False, reason=reject_reason
+                    question, [], [], safe=False, reason=reject_reason, status=status
                 ),
                 "chart_spec": {"type": "none", "x": None, "y": None},
                 "latency_ms": latency_ms,
                 "safe": False,
+                "status": status,
                 "guard_reason": reject_reason,
                 "provider": used_provider,
                 "cost_usd": 0.0,
@@ -1008,6 +1016,7 @@ class BIOperationsEngine:
             "chart_spec": self._build_chart_spec(columns, rows),
             "latency_ms": latency_ms,
             "safe": True,
+            "status": "ok",
             "understood": True,
             "guard_reason": None,
             "provider": used_provider,
