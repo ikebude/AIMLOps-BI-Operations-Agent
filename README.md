@@ -117,6 +117,8 @@ Latency is machine-dependent; the figures above were measured on the run that pr
 
 The API now has sign-up, sign-in, workspaces with their own database, owner and analyst roles, workspace API keys and a platform admin console. See [`docs/ACCOUNTS.md`](docs/ACCOUNTS.md).
 
+Owners can upload their own Excel or CSV data, confirm what each column means, and ask plain-English questions about it. See [`docs/YOUR_DATA.md`](docs/YOUR_DATA.md).
+
 ---
 
 ## How to Run

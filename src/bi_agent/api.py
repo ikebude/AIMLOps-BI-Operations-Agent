@@ -21,11 +21,13 @@ from src.bi_agent.accounts import (
     AccountError,
     User,
 )
+from src.bi_agent import datasets
+from src.bi_agent.datasets import DatasetError
 from src.bi_agent.engine import BIOperationsEngine
 from src.bi_agent.monitor import KPIAnomalyMonitor
 from src.bi_agent.seed import RetailDatabase, seed_all
 from src.bi_agent.sql_guard import MAX_SQL_CHARS
-from src.bi_agent.workspaces import get_control_plane, get_runtime
+from src.bi_agent.workspaces import get_control_plane, get_runtime, workspace_data_dir
 
 app = FastAPI(
     title="BI Operations Agent API",
@@ -39,6 +41,11 @@ _bearer = HTTPBearer(auto_error=False)
 
 @app.exception_handler(AccountError)
 def _account_error_handler(_: Request, exc: AccountError) -> JSONResponse:
+    return JSONResponse(status_code=exc.status, content={"detail": exc.message})
+
+
+@app.exception_handler(DatasetError)
+def _dataset_error_handler(_: Request, exc: DatasetError) -> JSONResponse:
     return JSONResponse(status_code=exc.status, content={"detail": exc.message})
 
 
@@ -142,6 +149,18 @@ def _get_components() -> tuple[RetailDatabase, BIOperationsEngine, KPIAnomalyMon
     return _db, _engine, _monitor  # type: ignore[return-value]
 
 
+def _require_retail_data(ctx: DataContext) -> None:
+    """KPI alerts and the digest still read the retail tables; uploaded data gets them later."""
+    if ctx.workspace_id is None:
+        return
+    db_file = workspace_data_dir(ctx.workspace_id) / "retail_ops.db"
+    if not datasets.has_demo_data(db_file):
+        raise HTTPException(
+            status_code=409,
+            detail="KPI alerts and the weekly digest work on the demo data for now; they come to uploaded data in a later stage.",
+        )
+
+
 def _components_for(ctx: DataContext) -> tuple[RetailDatabase, BIOperationsEngine, KPIAnomalyMonitor]:
     if ctx.workspace_id is None:
         return _get_components()
@@ -198,6 +217,7 @@ def get_kpi_anomalies(
     lookback_days: int = Query(10, ge=1, le=28),
     ctx: DataContext = Depends(require_data_access),
 ) -> Dict[str, Any]:
+    _require_retail_data(ctx)
     db, _, _ = _components_for(ctx)
     mon = KPIAnomalyMonitor(db=db, window_days=28, z_threshold=z_threshold)
     anomalies = mon.detect_anomalies(lookback_alert_days=lookback_days)
@@ -212,6 +232,7 @@ def get_kpi_anomalies(
 
 @app.get("/v1/digest/weekly")
 def get_weekly_digest(ctx: DataContext = Depends(require_data_access)) -> Dict[str, Any]:
+    _require_retail_data(ctx)
     _, _, monitor = _components_for(ctx)
     return monitor.generate_weekly_digest()
 
@@ -366,3 +387,118 @@ def admin_suspend(workspace_id: str, payload: SuspendRequest, admin: User = Depe
 @app.get("/v1/admin/audit")
 def admin_audit(_: User = Depends(require_admin)) -> Dict[str, Any]:
     return {"entries": get_control_plane().audit_entries()}
+
+
+# ---- Your own data: uploads and definitions ---------------------------------------------
+
+from starlette.concurrency import run_in_threadpool  # noqa: E402
+
+
+def _workspace_files(workspace_id: str) -> tuple:
+    data_dir = workspace_data_dir(workspace_id)
+    return data_dir, data_dir / "retail_ops.db"
+
+
+async def _read_limited(request: Request) -> bytes:
+    declared = request.headers.get("content-length")
+    if declared and declared.isdigit() and int(declared) > datasets.MAX_UPLOAD_BYTES:
+        raise HTTPException(status_code=413, detail="Files can be up to 20 MB.")
+    chunks: List[bytes] = []
+    size = 0
+    async for chunk in request.stream():
+        size += len(chunk)
+        if size > datasets.MAX_UPLOAD_BYTES:
+            raise HTTPException(status_code=413, detail="Files can be up to 20 MB.")
+        chunks.append(chunk)
+    return b"".join(chunks)
+
+
+def _ingest(workspace_id: str, name: str, content: bytes, content_type: str) -> Dict[str, Any]:
+    data_dir, db_file = _workspace_files(workspace_id)
+    frame = datasets.parse_upload(content, content_type)
+    typed, types = datasets.infer_types(frame)
+    stored = datasets.store_table(db_file, name, typed, types)
+    defs = datasets.draft_after_upload(data_dir, db_file, stored["table"], types)
+    get_runtime().invalidate(workspace_id)
+    stored["definitions_status"] = defs["status"]
+    return stored
+
+
+@app.put("/v1/workspaces/{workspace_id}/datasets/{name}", status_code=201)
+async def upload_dataset(
+    workspace_id: str, name: str, request: Request, user: User = Depends(require_user)
+) -> Dict[str, Any]:
+    """Upload a CSV (Content-Type: text/csv) or .xlsx file as the request body."""
+    require_owner(workspace_id, user)
+    content = await _read_limited(request)
+    content_type = request.headers.get("content-type", "")
+    result = await run_in_threadpool(_ingest, workspace_id, name, content, content_type)
+    get_control_plane().log(user, workspace_id, "dataset.upload", f"{result['table']} ({result['rows']} rows)")
+    return result
+
+
+@app.get("/v1/workspaces/{workspace_id}/datasets")
+def list_datasets(workspace_id: str, user: User = Depends(require_user)) -> Dict[str, Any]:
+    _member_role(user, workspace_id)
+    _, db_file = _workspace_files(workspace_id)
+    out = []
+    for table in datasets.list_tables(db_file):
+        cols = datasets.table_columns(db_file, table)
+        out.append(
+            {
+                "table": table,
+                "rows": cols[0]["rows"] if cols else 0,
+                "columns": [c["name"] for c in cols],
+                "demo": table in datasets.DEMO_TABLES,
+            }
+        )
+    return {"datasets": out}
+
+
+@app.delete("/v1/workspaces/{workspace_id}/datasets/{name}", status_code=204)
+def delete_dataset(workspace_id: str, name: str, user: User = Depends(require_user)) -> None:
+    require_owner(workspace_id, user)
+    data_dir, db_file = _workspace_files(workspace_id)
+    datasets.drop_table(db_file, name)
+    datasets.forget_table(data_dir, name)
+    get_runtime().invalidate(workspace_id)
+    get_control_plane().log(user, workspace_id, "dataset.delete", name)
+
+
+@app.delete("/v1/workspaces/{workspace_id}/demo-data")
+def delete_demo_data(workspace_id: str, user: User = Depends(require_user)) -> Dict[str, Any]:
+    require_owner(workspace_id, user)
+    _, db_file = _workspace_files(workspace_id)
+    removed = datasets.remove_demo_data(db_file)
+    get_runtime().invalidate(workspace_id)
+    get_control_plane().log(user, workspace_id, "dataset.remove_demo", ", ".join(removed))
+    return {"removed": removed}
+
+
+@app.get("/v1/workspaces/{workspace_id}/definitions")
+def get_definitions(workspace_id: str, user: User = Depends(require_user)) -> Dict[str, Any]:
+    _member_role(user, workspace_id)
+    data_dir, _ = _workspace_files(workspace_id)
+    return datasets.load_definitions(data_dir)
+
+
+@app.put("/v1/workspaces/{workspace_id}/definitions")
+def put_definitions(workspace_id: str, payload: Dict[str, Any], user: User = Depends(require_user)) -> Dict[str, Any]:
+    """Save an edited draft. It is checked against the real columns and stays a draft until confirmed."""
+    require_owner(workspace_id, user)
+    data_dir, db_file = _workspace_files(workspace_id)
+    clean = datasets.validate_definitions(db_file, payload)
+    datasets.save_definitions(data_dir, clean)
+    get_runtime().invalidate(workspace_id)
+    get_control_plane().log(user, workspace_id, "definitions.edit", None)
+    return clean
+
+
+@app.post("/v1/workspaces/{workspace_id}/definitions/confirm")
+def confirm_definitions(workspace_id: str, user: User = Depends(require_user)) -> Dict[str, Any]:
+    require_owner(workspace_id, user)
+    data_dir, _ = _workspace_files(workspace_id)
+    defs = datasets.confirm_definitions(data_dir)
+    get_runtime().invalidate(workspace_id)
+    get_control_plane().log(user, workspace_id, "definitions.confirm", None)
+    return defs
