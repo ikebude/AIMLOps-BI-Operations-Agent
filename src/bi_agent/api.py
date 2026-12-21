@@ -23,7 +23,8 @@ from src.bi_agent.accounts import (
     AccountError,
     User,
 )
-from src.bi_agent import datasets, sheets
+from src.bi_agent import datasets, ratelimit, sheets
+from src.bi_agent.bodylimit import BodySizeLimit
 from src.bi_agent.datasets import DatasetError
 from src.bi_agent.engine import BIOperationsEngine
 from src.bi_agent.monitor import KPIAnomalyMonitor
@@ -36,6 +37,9 @@ app = FastAPI(
     description="Governed NL-to-SQL over a semantic layer, rolling 28-day MAD KPI anomaly detection, and automated weekly executive digests.",
     version="1.0.0",
 )
+
+# JSON requests are small; only dataset uploads may be large, and they have their own 20 MB cap.
+app.add_middleware(BodySizeLimit, max_bytes=1_000_000)
 
 _api_key_header = APIKeyHeader(name="X-API-Key", auto_error=False)
 _bearer = HTTPBearer(auto_error=False)
@@ -56,6 +60,9 @@ async def _security_headers(request: Request, call_next):  # type: ignore[no-unt
     response.headers.setdefault("Referrer-Policy", "no-referrer")
     response.headers.setdefault("X-Frame-Options", "DENY")
     response.headers.setdefault("Permissions-Policy", "camera=(), microphone=(), geolocation=()")
+    # Browsers ignore this over plain http, so it is safe to send everywhere.
+    response.headers.setdefault("Strict-Transport-Security", "max-age=31536000")
+    response.headers.setdefault("Cross-Origin-Opener-Policy", "same-origin")
     if request.url.path == "/" or request.url.path.startswith("/app"):
         response.headers["Content-Security-Policy"] = APP_CSP
     if request.url.path.startswith("/v1/"):
@@ -237,7 +244,11 @@ def health_check() -> Dict[str, Any]:
 
 
 @app.post("/v1/ask", response_model=AskResponse)
-def ask_question(payload: AskRequest, ctx: DataContext = Depends(require_data_access)) -> Dict[str, Any]:
+def ask_question(
+    payload: AskRequest, request: Request, ctx: DataContext = Depends(require_data_access)
+) -> Dict[str, Any]:
+    ratelimit.enforce(ratelimit.ASK_IP_LIMIT, ratelimit.client_ip(request))
+    ratelimit.enforce(ratelimit.ASK_WORKSPACE_LIMIT, ctx.workspace_id or "shared-demo")
     if not payload.question or not payload.question.strip():
         raise HTTPException(status_code=400, detail="Question must not be empty.")
     _, engine, _ = _components_for(ctx)
@@ -310,7 +321,8 @@ def _signup_open() -> bool:
 
 
 @app.post("/v1/auth/signup", status_code=201)
-def signup(payload: SignupRequest) -> Dict[str, Any]:
+def signup(payload: SignupRequest, request: Request) -> Dict[str, Any]:
+    ratelimit.enforce(ratelimit.AUTH_LIMIT, ratelimit.client_ip(request))
     if not _signup_open():
         raise HTTPException(status_code=403, detail="Sign-up is closed on this server")
     control = get_control_plane()
@@ -324,7 +336,8 @@ def signup(payload: SignupRequest) -> Dict[str, Any]:
 
 
 @app.post("/v1/auth/login")
-def login(payload: LoginRequest) -> Dict[str, Any]:
+def login(payload: LoginRequest, request: Request) -> Dict[str, Any]:
+    ratelimit.enforce(ratelimit.AUTH_LIMIT, ratelimit.client_ip(request))
     control = get_control_plane()
     user = control.authenticate(payload.email, payload.password)
     token = control.create_session(user)
@@ -467,6 +480,7 @@ async def upload_dataset(
 ) -> Dict[str, Any]:
     """Upload a CSV (Content-Type: text/csv) or .xlsx file as the request body."""
     require_owner(workspace_id, user)
+    ratelimit.enforce(ratelimit.UPLOAD_LIMIT, workspace_id)
     content = await _read_limited(request)
     content_type = request.headers.get("content-type", "")
     result = await run_in_threadpool(_ingest, workspace_id, name, content, content_type)
@@ -560,6 +574,7 @@ async def import_google_sheet(
 ) -> Dict[str, Any]:
     """Import one tab of a Google Sheet (the tab in the link, or the first tab)."""
     require_owner(workspace_id, user)
+    ratelimit.enforce(ratelimit.UPLOAD_LIMIT, workspace_id)
     sheet_id, gid = sheets.parse_sheet_link(payload.url)
     result = await run_in_threadpool(_import_sheet, workspace_id, name, sheet_id, gid)
     get_control_plane().log(user, workspace_id, "dataset.import_sheet", f"{result['table']} ({result['rows']} rows)")
@@ -570,6 +585,7 @@ async def import_google_sheet(
 async def refresh_dataset(workspace_id: str, name: str, user: User = Depends(require_user)) -> Dict[str, Any]:
     """Fetch a Google Sheets dataset again. Confirmed meanings stay if the columns still match."""
     require_owner(workspace_id, user)
+    ratelimit.enforce(ratelimit.UPLOAD_LIMIT, workspace_id)
     data_dir, _ = _workspace_files(workspace_id)
     name = datasets.clean_identifier(name, fallback="data")
     source = sheets.load_sources(data_dir).get(name)

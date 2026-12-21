@@ -138,8 +138,11 @@ pip install -r requirements.txt -c constraints.txt   # or: make install
 # 2. Run the 50-question benchmark and safety evaluation
 python -m src.bi_agent.evaluate
 
-# 3. Run the unit & integration test suite (168 tests, plus a browser test)
+# 3. Run the unit & integration test suite (186 tests, plus a browser test)
 pytest -v
+
+# 3b. Speed and load check on the real server (make load)
+python -m src.bi_agent.load_check
 
 # 4. Launch the FastAPI service (the API fails closed without a key)
 export BI_AGENT_API_KEY="$(python -c 'import secrets;print(secrets.token_urlsafe(32))')"
@@ -157,7 +160,9 @@ streamlit run app.py --server.address 127.0.0.1
 ## Security Model
 
 - **AST SQL guard (sqlglot, SQLite dialect):** every query is parsed; exactly one `SELECT`/`WITH` statement is allowed. DDL/DML/`PRAGMA`/`ATTACH`/`COPY` nodes, SQL comments, table-valued functions, schema-qualified tables and unknown functions are rejected. Every table reference in the whole tree (comma joins, subqueries, CTE bodies, `UNION` arms) must be in the semantic-layer allow-list; a CTE name only counts as a CTE inside the query that defines it. SQL over 20,000 characters, or nested too deeply to parse, is rejected. The outer `LIMIT` is enforced (default 500, max 2000) and nested limits do not count.
-- **API key:** `/v1/*` endpoints require an `X-API-Key` header matching `BI_AGENT_API_KEY`; if the variable is unset the API returns 503 (fail closed). `/health` is public.
+- **Sign-in:** `/v1/*` data endpoints need a session plus `X-Workspace-Id`, a workspace key (`bia_...`), or the legacy `BI_AGENT_API_KEY` for the shared demo data (fails closed when unset). `/health` is public. See `docs/ACCOUNTS.md`.
+- **Request limits:** sign-ins and sign-ups per address, questions per address and per workspace, and uploads per workspace are limited (429 with `Retry-After`). Request bodies are capped at 1 MB except dataset uploads (20 MB).
+- **Full review:** `docs/SECURITY.md` lists what was attacked, what stops it, the open points and the speed check.
 - **Localhost bind:** the documented run commands and `Makefile` bind `127.0.0.1` (override with `HOST=...` only behind your own network controls).
 - **Raw SQL is treated like any other candidate:** a question that is itself a `SELECT` is passed to the guard, not refused outright, so anyone with the API key can run guarded read-only queries over the four allow-listed tables (including the synthetic `staff` names and salaries). The same applies to SQL returned by the optional LLM provider; it gets no extra trust.
 - **Value size cap:** the SQLite connection limits any single string/blob to 1 MB, so functions such as `printf('%900000000d', 1)` cannot exhaust memory.
