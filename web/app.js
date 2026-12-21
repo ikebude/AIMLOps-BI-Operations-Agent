@@ -32,6 +32,7 @@ const routes = {
   "/verify": verifyPage,
   "/invite": invitePage,
   "/account": accountPage,
+  "/billing": billingPage,
   "/ask": askPage,
   "/data": dataPage,
   "/definitions": definitionsPage,
@@ -74,7 +75,8 @@ const forgetLink = () => sessionStorage.removeItem(LINK_KEY);
 
 async function render() {
   takeEmailLink();
-  const path = (window.location.hash || "#/ask").slice(1) || "/ask";
+  // Paystack sends people back to #/billing with ?reference=... added, so drop any query.
+  const path = ((window.location.hash || "#/ask").slice(1) || "/ask").split("?")[0];
   const page = routes[path] || askPage;
   const publicPage = PUBLIC_PAGES.has(page);
   if (!session.token && !publicPage) {
@@ -112,6 +114,7 @@ function shell(path, page) {
         link("/data", "Data"),
         link("/definitions", "Column meanings"),
         link("/team", "Team"),
+        link("/billing", "Plan and billing"),
         isOwner() ? link("/keys", "API keys") : null,
         isOwner() ? link("/activity", "Activity") : null,
         state.user?.is_admin ? link("/admin", "Admin") : null,
@@ -310,6 +313,80 @@ async function accountPage(main) {
       : h("div", {}, h("p", { class: "muted small" }, "Not confirmed yet. Confirming lets you get password reset links you can trust."),
         action("Send confirmation link", async () => { const res = await api("POST", "/v1/auth/verify-email"); toast(res.detail); })));
   main.append(pageHead("Your account"), emailCard, h("div", { class: "card" }, h("h2", {}, "Password"), pwForm));
+}
+
+// ---- plan and billing ------------------------------------------------------------------
+const naira = (n) => (n ? `₦${fmt(n)}` : "Free");
+
+function paymentReference() {
+  const pick = (q) => new URLSearchParams(q).get("reference") || new URLSearchParams(q).get("trxref");
+  const hash = window.location.hash || "";
+  return pick(window.location.search) || (hash.includes("?") ? pick(hash.slice(hash.indexOf("?"))) : null);
+}
+
+function meter(label, used, limit) {
+  const pct = limit ? Math.min(100, Math.round((used / limit) * 100)) : 0;
+  return h("div", { class: "mt-12" },
+    h("div", { class: "row" }, h("div", { class: "grow small" }, label), h("div", { class: "small muted" }, `${fmt(used)} of ${fmt(limit)}`)),
+    h("div", { class: "meter", role: "progressbar", "aria-label": label, "aria-valuenow": used, "aria-valuemax": limit },
+      h("div", { class: `meter-fill w-${Math.round(pct / 5) * 5}${pct >= 100 ? " full" : ""}` })));
+}
+
+async function billingPage(main, ws) {
+  const owner = isOwner();
+  const ref = owner ? paymentReference() : null;
+  let b;
+  if (ref) {
+    // Back from Paystack: ask it directly, in case its webhook hasn't arrived yet.
+    history.replaceState(null, "", `${window.location.pathname}#/billing`);
+    try {
+      b = await api("POST", `/v1/workspaces/${ws.id}/billing/verify`, { json: { reference: ref } });
+      main.append(notice("ok", `Thanks. ${ws.name} is on the ${b.plan.name} plan.`));
+    } catch (err) {
+      main.append(notice("warn", `${errorText(err)} If you paid, the plan updates as soon as Paystack confirms it.`));
+    }
+  }
+  b = b || await api("GET", `/v1/workspaces/${ws.id}/billing`);
+  const plan = b.plan;
+  const ends = b.current_period_end && plan.code !== "free" ? `Paid until ${when(b.current_period_end)}` : "No end date";
+  main.append(pageHead("Plan and billing", `${ws.name} is on the ${plan.name} plan.`),
+    b.lapsed ? notice("warn", "The paid plan ended, so this workspace is back on Free. Pay again to restore it.") : null,
+    h("div", { class: "card" }, h("h2", {}, `This month (${b.usage.month})`),
+      meter("Questions asked", b.usage.questions, plan.questions_per_month),
+      meter("People, invitations included", b.usage.members, plan.members),
+      h("p", { class: "small muted mt-12" }, ends, b.enforced ? "" : " · Limits are shown but not enforced on this server.")));
+
+  const cards = b.plans.map((p) => h("div", { class: `card plan${p.code === plan.code ? " current" : ""}` },
+    h("h2", {}, p.name), h("div", { class: "price" }, naira(p.price_ngn), p.price_ngn ? h("span", { class: "small muted" }, " a month") : null),
+    h("ul", {},
+      h("li", {}, `${fmt(p.questions_per_month)} questions a month`),
+      h("li", {}, `${p.members} people`),
+      h("li", {}, `${p.datasets} datasets, files up to ${p.max_upload_mb} MB`)),
+    p.code === plan.code && p.code !== "free" && owner && b.payments_enabled
+      ? action("Pay for 30 more days", () => checkout(ws, p.code), "")
+      : p.code === plan.code ? h("span", { class: "badge" }, "Current plan")
+      : p.price_ngn && owner && b.payments_enabled ? action(`Choose ${p.name}`, () => checkout(ws, p.code), "primary")
+      : null));
+  main.append(h("div", { class: "grid-3" }, ...cards));
+  if (owner && !b.payments_enabled) main.append(notice("warn", "Online payments aren't set up on this server yet. Contact the provider to change plans."));
+  if (!owner) main.append(h("p", { class: "small muted" }, "Only owners can change the plan."));
+
+  if (owner && b.payments?.length) {
+    main.append(h("div", { class: "card" }, h("h2", {}, "Payments"), h("div", { class: "table-wrap" }, h("table", {},
+      h("thead", {}, h("tr", {}, h("th", {}, "Started"), h("th", {}, "Plan"), h("th", { class: "num" }, "Amount"), h("th", {}, "Status"), h("th", {}, "Reference"))),
+      h("tbody", {}, b.payments.map((p) => h("tr", {},
+        h("td", { class: "small muted" }, when(p.created_at)), h("td", {}, p.plan), h("td", { class: "num" }, naira(p.amount_kobo / 100)),
+        h("td", {}, h("span", { class: `badge ${p.status === "paid" ? "ok" : p.status === "failed" ? "bad" : ""}` }, p.status)),
+        h("td", { class: "mono small" }, p.reference))))))));
+  }
+}
+
+async function checkout(ws, plan) {
+  const res = await api("POST", `/v1/workspaces/${ws.id}/billing/checkout`, { json: { plan } });
+  const url = new URL(res.authorization_url);
+  // The server only returns Paystack addresses; check again before leaving the app.
+  if (url.protocol !== "https:" || !url.hostname.endsWith(".paystack.com")) throw new ApiError(502, "Unexpected payment page.");
+  window.location.assign(url.href);
 }
 
 // ---- ask -------------------------------------------------------------------------------
@@ -623,9 +700,17 @@ async function adminPage(main) {
   ]);
   main.append(pageHead("Admin", `${workspaces.length} workspaces · ${users.length} people`),
     h("div", { class: "card" }, h("h2", {}, "Workspaces"), h("div", { class: "table-wrap" }, h("table", {},
-      h("thead", {}, h("tr", {}, h("th", {}, "Name"), h("th", { class: "num" }, "Members"), h("th", { class: "num" }, "Active keys"), h("th", {}, "Created"), h("th", {}, "Status"), h("th", {}, ""))),
+      h("thead", {}, h("tr", {}, h("th", {}, "Name"), h("th", { class: "num" }, "Members"), h("th", { class: "num" }, "Active keys"), h("th", {}, "Plan"), h("th", {}, "Created"), h("th", {}, "Status"), h("th", {}, ""))),
       h("tbody", {}, workspaces.map((w) => h("tr", {},
         h("td", {}, w.name, h("div", { class: "mono small muted" }, w.id)), h("td", { class: "num" }, w.members), h("td", { class: "num" }, w.active_keys),
+        h("td", {}, h("span", { class: "badge" }, w.plan), w.plan_ends ? h("div", { class: "small muted" }, `until ${when(w.plan_ends)}`) : null,
+          action("Change", async () => {
+            const plan = window.prompt("Plan: free, starter or business", w.plan);
+            if (!plan) return;
+            const days = plan.trim() === "free" ? 0 : Number(window.prompt("For how many days?", "30"));
+            await api("POST", `/v1/admin/workspaces/${w.id}/plan`, { json: { plan: plan.trim(), days } });
+            render();
+          }, "link")),
         h("td", { class: "small muted" }, when(w.created_at)),
         h("td", {}, w.suspended ? h("span", { class: "badge bad" }, "Suspended") : h("span", { class: "badge ok" }, "Active")),
         h("td", {}, action(w.suspended ? "Restore" : "Suspend", async () => {

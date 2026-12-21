@@ -163,6 +163,7 @@ streamlit run app.py --server.address 127.0.0.1
 - **Sign-in:** `/v1/*` data endpoints need a session plus `X-Workspace-Id`, a workspace key (`bia_...`), or the legacy `BI_AGENT_API_KEY` for the shared demo data (fails closed when unset). `/health` is public. See `docs/ACCOUNTS.md`.
 - **Request limits:** sign-ins and sign-ups per address, questions per address and per workspace, and uploads per workspace are limited (429 with `Retry-After`). Request bodies are capped at 1 MB except dataset uploads (20 MB).
 - **Email:** confirmation, password reset, password change and invitations go through an outbox and SMTP. See `docs/EMAIL.md`.
+- **Payments:** plans, monthly usage and Paystack checkout with signed webhooks. Card details never reach this server. See `docs/BILLING.md`.
 - **Full review:** `docs/SECURITY.md` lists what was attacked, what stops it, the open points and the speed check.
 - **Localhost bind:** the documented run commands and `Makefile` bind `127.0.0.1` (override with `HOST=...` only behind your own network controls).
 - **Raw SQL is treated like any other candidate:** a question that is itself a `SELECT` is passed to the guard, not refused outright, so anyone with the API key can run guarded read-only queries over the four allow-listed tables (including the synthetic `staff` names and salaries). The same applies to SQL returned by the optional LLM provider; it gets no extra trust.
