@@ -103,8 +103,13 @@ def test_sign_up_upload_confirm_ask(server) -> None:
         page.locator("svg.chart").wait_for()
         assert page.locator("table td", has_text="Lekki").count() == 1
 
+        page.goto(base + "/app/#/billing")
+        page.get_by_role("heading", name="Plan and billing").wait_for()
+        page.get_by_role("progressbar", name="Questions asked").wait_for()
+
         page.goto(base + "/app/#/admin")
         page.get_by_text("Workspaces").first.wait_for()
+        page.get_by_role("heading", name="Emails").wait_for()
         browser.close()
     assert errors == []
 
