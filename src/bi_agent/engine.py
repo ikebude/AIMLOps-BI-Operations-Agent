@@ -799,10 +799,15 @@ class BIOperationsEngine:
         self.guard = guard or SQLGuard()
         self.compiler = compiler or SemanticPatternCompiler()
         self.provider = (provider or os.getenv("BI_AGENT_PROVIDER", "semantic")).lower()
+        # "fallback" (default): the deterministic compiler answers first and the AI model is
+        # asked only when it doesn't understand. "first": the AI model is asked first.
+        self.llm_mode = os.getenv("BI_AGENT_LLM_MODE", "fallback").lower()
+        self.llm_timeout = float(os.getenv("BI_AGENT_LLM_TIMEOUT", "10"))
 
     def _call_external_llm(self, question: str) -> Optional[str]:
         """Optional adapter for Anthropic Claude, OpenAI, or Ollama when configured."""
-        system_prompt = (
+        schema_text = getattr(self.compiler, "llm_schema_text", None)
+        system_prompt = schema_text() if callable(schema_text) else (
             "You are a SQL compiler for a Nigerian retail DuckDB/SQLite database.\n"
             "Approved tables:\n"
             "- stores(store_id, store_name, city, region, channel, opened_date, floor_area_sqm)\n"
@@ -832,7 +837,7 @@ class BIOperationsEngine:
                         "Authorization": f"Bearer {os.getenv('OPENAI_API_KEY')}",
                     },
                 )
-                with urllib.request.urlopen(req, timeout=4.0) as resp:
+                with urllib.request.urlopen(req, timeout=self.llm_timeout) as resp:
                     payload = json.loads(resp.read().decode("utf-8"))
                     return payload["choices"][0]["message"]["content"].strip()
 
@@ -854,7 +859,7 @@ class BIOperationsEngine:
                         "anthropic-version": "2023-06-01",
                     },
                 )
-                with urllib.request.urlopen(req, timeout=4.0) as resp:
+                with urllib.request.urlopen(req, timeout=self.llm_timeout) as resp:
                     payload = json.loads(resp.read().decode("utf-8"))
                     return payload["content"][0]["text"].strip()
 
@@ -872,7 +877,7 @@ class BIOperationsEngine:
                     data=req_body,
                     headers={"Content-Type": "application/json"},
                 )
-                with urllib.request.urlopen(req, timeout=4.0) as resp:
+                with urllib.request.urlopen(req, timeout=self.llm_timeout) as resp:
                     payload = json.loads(resp.read().decode("utf-8"))
                     return payload.get("response", "").strip()
         except Exception:
@@ -950,10 +955,19 @@ class BIOperationsEngine:
         """Translate a natural language question into SQL, validate via SQLGuard, execute, and summarize."""
         t0 = time.perf_counter()
 
-        candidate_sql = self._call_external_llm(question)
-        used_provider = self.provider if candidate_sql else "semantic_compiler"
+        candidate_sql: Optional[str] = None
+        used_provider = "semantic_compiler"
+        uses_llm = self.provider in ("anthropic", "openai", "ollama")
+        if uses_llm and self.llm_mode == "first":
+            candidate_sql = self._call_external_llm(question)
+            if candidate_sql:
+                used_provider = self.provider
         if not candidate_sql:
             candidate_sql = self.compiler.compile(question)
+            if uses_llm and self.llm_mode != "first" and candidate_sql.strip() == NOT_UNDERSTOOD:
+                llm_sql = self._call_external_llm(question)
+                if llm_sql:
+                    candidate_sql, used_provider = llm_sql, self.provider
 
         if candidate_sql.strip() == NOT_UNDERSTOOD:
             return {

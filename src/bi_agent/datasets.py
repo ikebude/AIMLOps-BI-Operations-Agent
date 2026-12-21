@@ -298,6 +298,7 @@ def draft_table_definition(db_path: Path, table: str, types: Dict[str, str]) -> 
                     )
                 ]
                 dimensions[col] = {"column": col, "label": _label(col), "synonyms": [], "values": values}
+    suggest_synonyms(measures, dimensions)
     return {
         "rows": int(total),
         "date_column": date_column,
@@ -305,6 +306,56 @@ def draft_table_definition(db_path: Path, table: str, types: Dict[str, str]) -> 
         "measures": measures,
         "dimensions": dimensions,
     }
+
+
+# Everyday words business owners use for common columns. The draft suggests them; the owner
+# can remove any before confirming. Each word goes to at most one column per dataset.
+_MONEY_COLUMN = re.compile(r"amount|revenue|sales|total|value|turnover|takings|income")
+_COUNT_COLUMN = re.compile(r"qty|quantity|units|pieces|volume|count")
+_MONEY_WORDS = ["sales", "revenue", "takings", "turnover", "money", "income", "sell", "sold", "selling",
+                "make", "made", "earn", "earned"]
+_COUNT_WORDS = ["units", "quantity", "items", "pieces", "qty"]
+_DIMENSION_WORDS = [
+    (re.compile(r"branch|store|shop|outlet|location"), ["branch", "store", "shop", "outlet", "location"]),
+    (re.compile(r"product|item|sku"), ["product", "item", "sku"]),
+    (re.compile(r"categor"), ["category"]),
+    (re.compile(r"customer|client"), ["customer", "client"]),
+    (re.compile(r"region|state|city|area"), ["region", "state", "city", "area"]),
+    (re.compile(r"channel"), ["channel"]),
+    (re.compile(r"staff|cashier|agent|rep"), ["staff", "cashier", "sales rep"]),
+]
+_STOP_PARTS = {"ngn", "usd", "naira", "the", "and", "of", "no", "id", "code", "num"}
+
+
+def suggest_synonyms(measures: Dict[str, Any], dimensions: Dict[str, Any]) -> None:
+    taken = set()
+    for entry in list(measures.values()) + list(dimensions.values()):
+        taken.add(entry["label"].lower())
+        taken.add(entry["column"].replace("_", " "))
+
+    def give(entry: Dict[str, Any], words: List[str]) -> None:
+        for w in words:
+            if w not in taken:
+                entry["synonyms"].append(w)
+                taken.add(w)
+
+    # Single words from multi-word column names: "amount_ngn" can be asked about as "amount".
+    for entry in list(measures.values()) + list(dimensions.values()):
+        parts = [p for p in entry["column"].split("_") if len(p) >= 3 and p not in _STOP_PARTS]
+        if len(parts) >= 1 and parts[0] != entry["column"]:
+            give(entry, parts[:1])
+    money = next((m for m in measures.values() if _MONEY_COLUMN.search(m["column"])), None)
+    if money is None and len(measures) == 1:
+        money = next(iter(measures.values()))
+    if money is not None:
+        give(money, _MONEY_WORDS)
+    count = next((m for m in measures.values() if _COUNT_COLUMN.search(m["column"]) and m is not money), None)
+    if count is not None:
+        give(count, _COUNT_WORDS)
+    for pattern, words in _DIMENSION_WORDS:
+        dim = next((d for d in dimensions.values() if pattern.search(d["column"])), None)
+        if dim is not None:
+            give(dim, words)
 
 
 def draft_after_upload(data_dir: Path, db_path: Path, table: str, types: Dict[str, str]) -> Dict[str, Any]:
