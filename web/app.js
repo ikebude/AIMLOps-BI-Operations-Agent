@@ -1,0 +1,508 @@
+// BI Operations Agent web app: sign-in, ask, data, meanings, team, API keys, activity, admin.
+import { h, clear, toast, notice, fmt, when, logo } from "./dom.js";
+import { api, session, ApiError } from "./api.js";
+import { chartFor } from "./chart.js";
+
+const root = document.getElementById("root");
+const state = { user: null, workspaces: [], history: [] };
+
+const currentWorkspace = () => state.workspaces.find((w) => w.id === session.workspace) || state.workspaces[0] || null;
+const isOwner = () => currentWorkspace()?.role === "owner";
+
+function errorText(err) {
+  return err instanceof ApiError ? err.message : "Something went wrong. Try again.";
+}
+
+// A button that disables itself while its request runs and shows errors in place.
+function action(label, fn, cls = "") {
+  const btn = h("button", { class: cls, type: "button" }, label);
+  btn.addEventListener("click", async () => {
+    btn.disabled = true;
+    try { await fn(); } catch (err) { toast(errorText(err)); } finally { btn.disabled = false; }
+  });
+  return btn;
+}
+
+// ---- routing ---------------------------------------------------------------------------
+const routes = {
+  "/signin": signInPage,
+  "/signup": signUpPage,
+  "/ask": askPage,
+  "/data": dataPage,
+  "/definitions": definitionsPage,
+  "/team": teamPage,
+  "/keys": keysPage,
+  "/activity": activityPage,
+  "/admin": adminPage,
+};
+
+async function loadMe() {
+  const me = await api("GET", "/v1/me");
+  state.user = me.user;
+  state.workspaces = me.workspaces;
+  if (!state.workspaces.some((w) => w.id === session.workspace)) {
+    session.workspace = state.workspaces[0]?.id || null;
+  }
+}
+
+async function render() {
+  const path = (window.location.hash || "#/ask").slice(1) || "/ask";
+  const page = routes[path] || askPage;
+  const publicPage = page === signInPage || page === signUpPage;
+  if (!session.token && !publicPage) {
+    window.location.hash = "#/signin";
+    return;
+  }
+  if (session.token && !state.user && !publicPage) {
+    try { await loadMe(); } catch (err) { if (!(err instanceof ApiError) || err.status !== 401) toast(errorText(err)); return; }
+  }
+  if (publicPage) {
+    clear(root).appendChild(page());
+    return;
+  }
+  clear(root).appendChild(shell(path, page));
+}
+
+window.addEventListener("hashchange", render);
+
+// ---- layout ----------------------------------------------------------------------------
+function shell(path, page) {
+  const ws = currentWorkspace();
+  const link = (href, label) => h("a", { href: `#${href}`, class: path === href ? "active" : "" }, label);
+  const switcher = h("select", {
+    "aria-label": "Workspace",
+    onchange: (e) => { session.workspace = e.target.value; state.history = []; render(); },
+  }, state.workspaces.map((w) => h("option", { value: w.id, selected: w.id === ws?.id }, w.name)));
+
+  const main = h("main", { class: "main" });
+  const layout = h("div", { class: "layout" },
+    h("aside", { class: "sidebar" },
+      logo(),
+      h("div", {}, h("label", { for: "ws" }, "Workspace"), switcher),
+      h("nav", { "aria-label": "Main" },
+        link("/ask", "Ask"),
+        link("/data", "Data"),
+        link("/definitions", "Column meanings"),
+        link("/team", "Team"),
+        isOwner() ? link("/keys", "API keys") : null,
+        isOwner() ? link("/activity", "Activity") : null,
+        state.user?.is_admin ? link("/admin", "Admin") : null,
+      ),
+      h("div", {}, action("New workspace", newWorkspace)),
+      h("div", { class: "foot" },
+        h("div", {}, state.user?.email),
+        h("button", { class: "link", type: "button", onclick: signOut }, "Sign out")),
+    ),
+    main);
+  switcher.id = "ws";
+  Promise.resolve(page(main, ws)).catch((err) => main.appendChild(notice("bad", errorText(err))));
+  return layout;
+}
+
+async function signOut() {
+  try { await api("POST", "/v1/auth/logout"); } catch { /* already signed out */ }
+  session.clear();
+  state.user = null;
+  state.workspaces = [];
+  window.location.hash = "#/signin";
+}
+
+async function newWorkspace() {
+  const name = window.prompt("Name of the new workspace");
+  if (!name) return;
+  const ws = await api("POST", "/v1/workspaces", { json: { name } });
+  await loadMe();
+  session.workspace = ws.id;
+  toast(`Created ${ws.name}.`);
+  render();
+}
+
+function pageHead(title, subtitle, ...right) {
+  return h("div", { class: "page-head" },
+    h("div", {}, h("h1", {}, title), subtitle ? h("p", { class: "muted" }, subtitle) : null),
+    h("div", { class: "row" }, ...right));
+}
+
+// ---- sign in / sign up -----------------------------------------------------------------
+function authCard(title, form, footer) {
+  return h("div", { class: "auth" }, h("div", { class: "auth-card" }, logo(), h("div", { class: "card" }, h("h1", {}, title), form), footer));
+}
+
+function signInPage() {
+  const msg = h("div");
+  const email = h("input", { type: "email", id: "email", autocomplete: "email", required: true });
+  const password = h("input", { type: "password", id: "password", autocomplete: "current-password", required: true });
+  const submit = h("button", { class: "primary", type: "submit" }, "Sign in");
+  const form = h("form", {
+    onsubmit: async (e) => {
+      e.preventDefault();
+      submit.disabled = true;
+      clear(msg);
+      try {
+        const res = await api("POST", "/v1/auth/login", { json: { email: email.value, password: password.value } });
+        session.token = res.token;
+        state.user = res.user;
+        state.workspaces = res.workspaces;
+        session.workspace = res.workspaces[0]?.id || null;
+        window.location.hash = "#/ask";
+      } catch (err) {
+        msg.appendChild(notice("bad", errorText(err)));
+      } finally {
+        submit.disabled = false;
+      }
+    },
+  }, msg, h("label", { for: "email" }, "Email"), email, h("label", { for: "password" }, "Password"), password,
+    h("div", { class: "row mt-16" }, submit));
+  return authCard("Sign in", form, h("p", { class: "muted small mt-12" }, "New here? ", h("a", { href: "#/signup" }, "Create an account")));
+}
+
+function signUpPage() {
+  const msg = h("div");
+  const email = h("input", { type: "email", id: "email", autocomplete: "email", required: true });
+  const password = h("input", { type: "password", id: "password", autocomplete: "new-password", minlength: 10, required: true });
+  const company = h("input", { type: "text", id: "company", required: true, maxlength: 80, placeholder: "e.g. Ada Stores" });
+  const submit = h("button", { class: "primary", type: "submit" }, "Create account");
+  const form = h("form", {
+    onsubmit: async (e) => {
+      e.preventDefault();
+      submit.disabled = true;
+      clear(msg);
+      try {
+        const res = await api("POST", "/v1/auth/signup", {
+          json: { email: email.value, password: password.value, workspace_name: company.value },
+        });
+        session.token = res.token;
+        state.user = res.user;
+        state.workspaces = [res.workspace];
+        session.workspace = res.workspace.id;
+        window.location.hash = "#/data";
+      } catch (err) {
+        msg.appendChild(notice("bad", errorText(err)));
+      } finally {
+        submit.disabled = false;
+      }
+    },
+  }, msg,
+    h("label", { for: "company" }, "Business or workspace name"), company,
+    h("label", { for: "email" }, "Email"), email,
+    h("label", { for: "password" }, "Password (10 characters or more)"), password,
+    h("div", { class: "row mt-16" }, submit));
+  return authCard("Create your account", form, h("p", { class: "muted small mt-12" }, "Already have one? ", h("a", { href: "#/signin" }, "Sign in")));
+}
+
+// ---- ask -------------------------------------------------------------------------------
+async function askPage(main, ws) {
+  const defs = await api("GET", `/v1/workspaces/${ws.id}/definitions`).catch(() => ({ status: "none", tables: {} }));
+  const usesOwnData = defs.status === "confirmed";
+  const examples = usesOwnData ? ownExamples(defs) : [
+    "What was the total revenue in Lagos in 2025?",
+    "Orders by channel in Q4 2025",
+    "Which store had the highest gross margin in December 2025?",
+  ];
+  const input = h("input", { type: "text", id: "q", placeholder: "Ask a question about your numbers", maxlength: 2000, autocomplete: "off" });
+  const result = h("div");
+  const history = h("div", { class: "history" });
+
+  async function ask(question) {
+    if (!question.trim()) return;
+    input.value = question;
+    clear(result).appendChild(h("p", { class: "muted" }, "Working it out…"));
+    try {
+      const res = await api("POST", "/v1/ask", { json: { question }, workspace: ws.id });
+      state.history = [question, ...state.history.filter((q) => q !== question)].slice(0, 8);
+      clear(result).appendChild(answerCard(res));
+      drawHistory();
+    } catch (err) {
+      clear(result).appendChild(notice("bad", errorText(err)));
+    }
+  }
+
+  function drawHistory() {
+    clear(history);
+    if (!state.history.length) return;
+    history.appendChild(h("h3", {}, "Recent questions"));
+    state.history.forEach((q) => history.appendChild(h("button", { type: "button", onclick: () => ask(q) }, q)));
+  }
+
+  main.append(
+    pageHead("Ask", usesOwnData ? "Answers come from your confirmed data." : "Answers come from the demo shop data until you upload yours and confirm what the columns mean."),
+    h("form", { class: "ask-box", onsubmit: (e) => { e.preventDefault(); ask(input.value); } },
+      h("label", { for: "q", class: "sr-only" }, "Question"), input, h("button", { class: "primary", type: "submit" }, "Ask")),
+    h("div", { class: "chips" }, examples.map((q) => h("button", { class: "chip", type: "button", onclick: () => ask(q) }, q))),
+    h("div", { class: "mt-20" }, result),
+    history);
+  drawHistory();
+  input.focus();
+}
+
+function ownExamples(defs) {
+  const out = [];
+  for (const t of Object.values(defs.tables || {})) {
+    const m = Object.values(t.measures || {})[0];
+    const d = Object.values(t.dimensions || {})[0];
+    if (m && d) out.push(`Total ${m.label} by ${d.label}`);
+    if (m && t.date_column) out.push(`${m.label} by month`);
+    if (m && d) out.push(`Top 5 ${d.label} by ${m.label} last month`);
+    if (out.length >= 3) break;
+  }
+  return out.slice(0, 3);
+}
+
+function answerCard(res) {
+  const card = h("div", { class: "card answer" });
+  if (res.status === "not_understood") {
+    card.append(h("h3", {}, "I didn't understand that yet"), h("p", { class: "muted" }, res.summary_text));
+    return card;
+  }
+  if (res.status === "blocked") {
+    card.append(notice("bad", res.summary_text), sqlBlock(res.sql));
+    return card;
+  }
+  if (res.status === "error") {
+    card.append(notice("warn", res.summary_text), sqlBlock(res.sql));
+    return card;
+  }
+  const rows = res.rows || [];
+  const cols = res.columns || [];
+  if (rows.length === 1 && cols.length <= 4) {
+    card.append(h("div", { class: "kpis" }, cols.map((c) => h("div", { class: "kpi" }, h("div", { class: "v" }, fmt(rows[0][c])), h("div", { class: "k" }, c.replaceAll("_", " "))))));
+  } else {
+    card.append(h("p", { class: "summary" }, res.summary_text));
+    const chart = chartFor(res.chart_spec, rows);
+    if (chart) card.append(chart);
+  }
+  if (rows.length) card.append(resultTable(cols, rows));
+  card.append(h("p", { class: "muted small mt-10" }, `${rows.length} row${rows.length === 1 ? "" : "s"} · ${fmt(res.latency_ms)} ms`), sqlBlock(res.sql));
+  return card;
+}
+
+function sqlBlock(sql) {
+  if (!sql) return null;
+  return h("details", {}, h("summary", {}, "Show the SQL"), h("pre", { class: "mono" }, sql));
+}
+
+function resultTable(cols, rows) {
+  const numeric = new Set(cols.filter((c) => rows.every((r) => r[c] === null || typeof r[c] === "number")));
+  return h("div", { class: "table-wrap" }, h("table", {},
+    h("thead", {}, h("tr", {}, cols.map((c) => h("th", { class: numeric.has(c) ? "num" : "" }, c.replaceAll("_", " "))))),
+    h("tbody", {}, rows.slice(0, 200).map((r) => h("tr", {}, cols.map((c) => h("td", { class: numeric.has(c) ? "num" : "" }, fmt(r[c]))))))));
+}
+
+// ---- data ------------------------------------------------------------------------------
+async function dataPage(main, ws) {
+  const list = await api("GET", `/v1/workspaces/${ws.id}/datasets`);
+  const owner = isOwner();
+  main.append(pageHead("Data", "Your datasets in this workspace. Upload a CSV or Excel file, or import a Google Sheet."));
+
+  if (owner) {
+    const nameInput = h("input", { type: "text", id: "dsname", placeholder: "e.g. sales", maxlength: 55 });
+    const fileInput = h("input", { type: "file", id: "file", accept: ".csv,.xlsx,text/csv,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" });
+    const drop = h("div", { class: "drop" }, "Drop a .csv or .xlsx file here, or choose one below.");
+    const status = h("div");
+    const upload = async (file) => {
+      if (!file) return;
+      const name = nameInput.value.trim() || file.name.replace(/\.[^.]+$/, "");
+      const type = file.name.toLowerCase().endsWith(".xlsx")
+        ? "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" : "text/csv";
+      clear(status).appendChild(h("p", { class: "muted" }, `Uploading ${file.name}…`));
+      try {
+        const res = await api("PUT", `/v1/workspaces/${ws.id}/datasets/${encodeURIComponent(name)}`, { body: file, headers: { "Content-Type": type } });
+        toast(`${res.table}: ${fmt(res.rows)} rows loaded. Check the column meanings next.`);
+        window.location.hash = "#/definitions";
+      } catch (err) {
+        clear(status).appendChild(notice("bad", errorText(err)));
+      }
+    };
+    drop.addEventListener("dragover", (e) => { e.preventDefault(); drop.classList.add("over"); });
+    drop.addEventListener("dragleave", () => drop.classList.remove("over"));
+    drop.addEventListener("drop", (e) => { e.preventDefault(); drop.classList.remove("over"); upload(e.dataTransfer.files[0]); });
+    fileInput.addEventListener("change", () => upload(fileInput.files[0]));
+
+    const sheetUrl = h("input", { type: "url", id: "sheet", placeholder: "https://docs.google.com/spreadsheets/d/…" });
+    const sheetName = h("input", { type: "text", id: "sheetname", placeholder: "e.g. sales", maxlength: 55 });
+    const sheetStatus = h("div");
+
+    main.append(h("div", { class: "grid-2" },
+      h("div", { class: "card" }, h("h2", {}, "Upload a file"),
+        h("label", { for: "dsname" }, "Dataset name (optional)"), nameInput,
+        h("div", { class: "mt-12" }, drop),
+        h("label", { for: "file" }, "Or choose a file"), fileInput, status,
+        h("p", { class: "muted small mt-10" }, "Up to 20 MB. Uploading again under the same name replaces it.")),
+      h("div", { class: "card" }, h("h2", {}, "Import a Google Sheet"),
+        h("p", { class: "muted small" }, "Share the sheet as \u201cAnyone with the link can view\u201d first."),
+        h("label", { for: "sheet" }, "Sheet link"), sheetUrl,
+        h("label", { for: "sheetname" }, "Dataset name"), sheetName, sheetStatus,
+        h("div", { class: "row mt-12" }, action("Import", async () => {
+          clear(sheetStatus);
+          const name = sheetName.value.trim() || "sheet";
+          const res = await api("POST", `/v1/workspaces/${ws.id}/datasets/${encodeURIComponent(name)}/google-sheet`, { json: { url: sheetUrl.value } })
+            .catch((err) => { sheetStatus.appendChild(notice("bad", errorText(err))); return null; });
+          if (res) { toast(`${res.table}: ${fmt(res.rows)} rows imported.`); window.location.hash = "#/definitions"; }
+        }, "primary")))));
+  }
+
+  const rows = list.datasets || [];
+  const hasDemo = rows.some((d) => d.demo);
+  const table = rows.length ? h("div", { class: "table-wrap" }, h("table", {},
+    h("thead", {}, h("tr", {}, h("th", {}, "Dataset"), h("th", {}, "Source"), h("th", { class: "num" }, "Rows"), h("th", {}, "Columns"), owner ? h("th", {}, "") : null)),
+    h("tbody", {}, rows.map((d) => h("tr", {},
+      h("td", {}, h("strong", {}, d.table)),
+      h("td", {}, h("span", { class: "badge" }, d.source?.type === "google_sheet" ? "Google Sheet" : d.demo ? "Demo" : "Upload")),
+      h("td", { class: "num" }, fmt(d.rows)),
+      h("td", { class: "small muted" }, d.columns.join(", ")),
+      owner && !d.demo ? h("td", {}, h("div", { class: "row" },
+        d.source?.type === "google_sheet" ? action("Refresh", async () => { await api("POST", `/v1/workspaces/${ws.id}/datasets/${d.table}/refresh`); toast(`${d.table} refreshed.`); render(); }) : null,
+        action("Delete", async () => {
+          if (!window.confirm(`Delete ${d.table}? This removes its rows from this workspace.`)) return;
+          await api("DELETE", `/v1/workspaces/${ws.id}/datasets/${d.table}`); toast(`${d.table} deleted.`); render();
+        }, "danger"))) : owner ? h("td", {}) : null))))) : h("div", { class: "empty" }, "No datasets yet.");
+
+  main.append(h("div", { class: "card" },
+    h("div", { class: "page-head mb-12" }, h("h2", {}, "Datasets"),
+      owner && hasDemo ? action("Remove demo data", async () => {
+        if (!window.confirm("Remove the demo shop data from this workspace? This can't be undone.")) return;
+        await api("DELETE", `/v1/workspaces/${ws.id}/demo-data`); toast("Demo data removed."); render();
+      }, "danger") : null),
+    table));
+}
+
+// ---- column meanings -------------------------------------------------------------------
+async function definitionsPage(main, ws) {
+  const defs = await api("GET", `/v1/workspaces/${ws.id}/definitions`);
+  const owner = isOwner();
+  const statusBadge = defs.status === "confirmed" ? h("span", { class: "badge ok" }, "Confirmed")
+    : defs.status === "draft" ? h("span", { class: "badge warn" }, "Draft, not used yet") : h("span", { class: "badge" }, "Nothing yet");
+  main.append(pageHead("Column meanings", "Tell the agent which columns are amounts, which are categories and which is the date. Questions use these only after you confirm them.", statusBadge));
+
+  const tables = Object.entries(defs.tables || {});
+  if (!tables.length) {
+    main.append(h("div", { class: "empty" }, "Upload a dataset first. A draft appears here straight after."));
+    return;
+  }
+  const edits = JSON.parse(JSON.stringify(defs));
+  const synonymsInput = (item) => h("input", {
+    type: "text", value: (item.synonyms || []).join(", "), disabled: !owner, "aria-label": "Other words people use",
+    oninput: (e) => { item.synonyms = e.target.value.split(",").map((s) => s.trim()).filter(Boolean); },
+  });
+  const labelInput = (item) => h("input", { type: "text", value: item.label || "", disabled: !owner, maxlength: 60, "aria-label": "Label", oninput: (e) => { item.label = e.target.value; } });
+
+  for (const [name, t] of tables) {
+    const et = edits.tables[name];
+    const measureRows = Object.entries(et.measures || {}).map(([key, m]) => h("tr", {},
+      h("td", { class: "mono" }, m.column), h("td", {}, labelInput(m)),
+      h("td", {}, h("select", { disabled: !owner, "aria-label": "How to add up", onchange: (e) => { m.agg = e.target.value; } },
+        [["sum", "Add up"], ["avg", "Average"], ["min", "Smallest"], ["max", "Largest"]].map(([v, l]) => h("option", { value: v, selected: m.agg === v }, l)))),
+      h("td", {}, synonymsInput(m)),
+      h("td", {}, owner ? h("button", { class: "link", type: "button", onclick: (e) => { delete et.measures[key]; e.target.closest("tr").remove(); } }, "Remove") : null)));
+    const dimRows = Object.entries(et.dimensions || {}).map(([key, d]) => h("tr", {},
+      h("td", { class: "mono" }, d.column), h("td", {}, labelInput(d)),
+      h("td", { class: "small muted" }, (d.values || []).slice(0, 6).join(", ") + ((d.values || []).length > 6 ? "…" : "")),
+      h("td", {}, synonymsInput(d)),
+      h("td", {}, owner ? h("button", { class: "link", type: "button", onclick: (e) => { delete et.dimensions[key]; e.target.closest("tr").remove(); } }, "Remove") : null)));
+    main.append(h("div", { class: "card" },
+      h("h2", {}, name), h("p", { class: "muted small" }, `${fmt(t.rows)} rows${t.date_column ? ` · date column: ${t.date_column} · latest date ${t.latest_date}` : " · no date column"}`),
+      h("h3", { class: "mt-12" }, "Amounts"),
+      measureRows.length ? h("div", { class: "table-wrap" }, h("table", {}, h("thead", {}, h("tr", {}, h("th", {}, "Column"), h("th", {}, "Label"), h("th", {}, "How to add up"), h("th", {}, "Other words people use (comma separated)"), h("th", {}, ""))), h("tbody", {}, measureRows))) : h("p", { class: "muted small" }, "No amount columns found."),
+      h("h3", { class: "mt-16" }, "Categories"),
+      dimRows.length ? h("div", { class: "table-wrap" }, h("table", {}, h("thead", {}, h("tr", {}, h("th", {}, "Column"), h("th", {}, "Label"), h("th", {}, "Values"), h("th", {}, "Other words people use (comma separated)"), h("th", {}, ""))), h("tbody", {}, dimRows))) : h("p", { class: "muted small" }, "No category columns found.")));
+  }
+
+  if (owner) {
+    main.append(h("div", { class: "row mt-16" },
+      action("Save changes", async () => { await api("PUT", `/v1/workspaces/${ws.id}/definitions`, { json: edits }); toast("Saved as a draft."); render(); }),
+      action("Confirm and use these", async () => {
+        await api("PUT", `/v1/workspaces/${ws.id}/definitions`, { json: edits });
+        await api("POST", `/v1/workspaces/${ws.id}/definitions/confirm`);
+        toast("Confirmed. Questions now use your data.");
+        window.location.hash = "#/ask";
+      }, "primary")));
+  }
+}
+
+// ---- team ------------------------------------------------------------------------------
+async function teamPage(main, ws) {
+  const { members } = await api("GET", `/v1/workspaces/${ws.id}/members`);
+  const owner = isOwner();
+  main.append(pageHead("Team", "People who can use this workspace. Owners manage data, people and keys; analysts ask questions."));
+  if (owner) {
+    const email = h("input", { type: "email", id: "memail", placeholder: "colleague@business.com" });
+    const role = h("select", { id: "mrole", "aria-label": "Role" }, h("option", { value: "analyst" }, "Analyst"), h("option", { value: "owner" }, "Owner"));
+    main.append(h("div", { class: "card" }, h("h2", {}, "Add someone"),
+      h("p", { class: "muted small" }, "They need an account first. Email invitations come in a later update."),
+      h("div", { class: "row" }, h("div", { class: "grow" }, email), role,
+        action("Add", async () => { await api("POST", `/v1/workspaces/${ws.id}/members`, { json: { email: email.value, role: role.value } }); toast("Added."); render(); }, "primary"))));
+  }
+  main.append(h("div", { class: "card" }, h("div", { class: "table-wrap" }, h("table", {},
+    h("thead", {}, h("tr", {}, h("th", {}, "Email"), h("th", {}, "Role"), h("th", {}, "Since"), h("th", {}, ""))),
+    h("tbody", {}, members.map((m) => h("tr", {},
+      h("td", {}, m.email), h("td", {}, h("span", { class: "badge" }, m.role)), h("td", { class: "small muted" }, when(m.created_at)),
+      h("td", {}, owner || m.id === state.user.id ? action(m.id === state.user.id ? "Leave" : "Remove", async () => {
+        if (!window.confirm(m.id === state.user.id ? "Leave this workspace?" : `Remove ${m.email}?`)) return;
+        await api("DELETE", `/v1/workspaces/${ws.id}/members/${m.id}`);
+        if (m.id === state.user.id) { await loadMe(); session.workspace = state.workspaces[0]?.id || null; }
+        render();
+      }, "danger") : null))))))));
+}
+
+// ---- API keys --------------------------------------------------------------------------
+async function keysPage(main, ws) {
+  if (!isOwner()) { main.append(notice("warn", "Only owners can manage API keys.")); return; }
+  const { api_keys: keys } = await api("GET", `/v1/workspaces/${ws.id}/api-keys`);
+  const name = h("input", { type: "text", id: "kname", placeholder: "e.g. Reporting script", maxlength: 80 });
+  const reveal = h("div");
+  main.append(pageHead("API keys", "Keys let your own systems ask questions in this workspace. Send one as the X-API-Key header."),
+    h("div", { class: "card" }, h("h2", {}, "Create a key"),
+      h("div", { class: "row" }, h("div", { class: "grow" }, name), action("Create", async () => {
+        const res = await api("POST", `/v1/workspaces/${ws.id}/api-keys`, { json: { name: name.value || "API key" } });
+        clear(reveal).append(notice("warn", "Copy this key now. It won't be shown again."), h("pre", { class: "mono key-reveal" }, res.key));
+      }, "primary")), reveal),
+    h("div", { class: "card" }, keys.length ? h("div", { class: "table-wrap" }, h("table", {},
+      h("thead", {}, h("tr", {}, h("th", {}, "Name"), h("th", {}, "Starts with"), h("th", {}, "Created"), h("th", {}, "Status"), h("th", {}, ""))),
+      h("tbody", {}, keys.map((k) => h("tr", {},
+        h("td", {}, k.name), h("td", { class: "mono" }, `${k.prefix}…`), h("td", { class: "small muted" }, when(k.created_at)),
+        h("td", {}, k.revoked_at ? h("span", { class: "badge bad" }, "Revoked") : h("span", { class: "badge ok" }, "Active")),
+        h("td", {}, k.revoked_at ? null : action("Revoke", async () => {
+          if (!window.confirm(`Revoke ${k.name}? Anything using it stops working.`)) return;
+          await api("DELETE", `/v1/workspaces/${ws.id}/api-keys/${k.id}`); render();
+        }, "danger"))))))) : h("div", { class: "empty" }, "No keys yet.")));
+}
+
+// ---- activity and admin ----------------------------------------------------------------
+function auditTable(entries) {
+  if (!entries.length) return h("div", { class: "empty" }, "Nothing recorded yet.");
+  return h("div", { class: "table-wrap" }, h("table", {},
+    h("thead", {}, h("tr", {}, h("th", {}, "When"), h("th", {}, "What"), h("th", {}, "Details"), h("th", {}, "By user"))),
+    h("tbody", {}, entries.map((e) => h("tr", {},
+      h("td", { class: "small muted" }, when(e.at)), h("td", { class: "mono" }, e.action), h("td", { class: "small" }, e.detail || ""), h("td", { class: "small muted" }, e.actor_user_id ?? ""))))));
+}
+
+async function activityPage(main, ws) {
+  if (!isOwner()) { main.append(notice("warn", "Only owners can see activity.")); return; }
+  const { entries } = await api("GET", `/v1/workspaces/${ws.id}/audit`);
+  main.append(pageHead("Activity", "Changes to this workspace's people, keys and data."), h("div", { class: "card" }, auditTable(entries)));
+}
+
+async function adminPage(main) {
+  if (!state.user?.is_admin) { main.append(notice("warn", "Platform admins only.")); return; }
+  const [{ workspaces }, { users }, { entries }] = await Promise.all([
+    api("GET", "/v1/admin/workspaces"), api("GET", "/v1/admin/users"), api("GET", "/v1/admin/audit"),
+  ]);
+  main.append(pageHead("Admin", `${workspaces.length} workspaces · ${users.length} people`),
+    h("div", { class: "card" }, h("h2", {}, "Workspaces"), h("div", { class: "table-wrap" }, h("table", {},
+      h("thead", {}, h("tr", {}, h("th", {}, "Name"), h("th", { class: "num" }, "Members"), h("th", { class: "num" }, "Active keys"), h("th", {}, "Created"), h("th", {}, "Status"), h("th", {}, ""))),
+      h("tbody", {}, workspaces.map((w) => h("tr", {},
+        h("td", {}, w.name, h("div", { class: "mono small muted" }, w.id)), h("td", { class: "num" }, w.members), h("td", { class: "num" }, w.active_keys),
+        h("td", { class: "small muted" }, when(w.created_at)),
+        h("td", {}, w.suspended ? h("span", { class: "badge bad" }, "Suspended") : h("span", { class: "badge ok" }, "Active")),
+        h("td", {}, action(w.suspended ? "Restore" : "Suspend", async () => {
+          if (!w.suspended && !window.confirm(`Suspend ${w.name}? Its people and keys lose access to its data.`)) return;
+          await api("POST", `/v1/admin/workspaces/${w.id}/suspend`, { json: { suspended: !w.suspended } }); render();
+        }, w.suspended ? "" : "danger")))))))),
+    h("div", { class: "card" }, h("h2", {}, "People"), h("div", { class: "table-wrap" }, h("table", {},
+      h("thead", {}, h("tr", {}, h("th", {}, "Email"), h("th", { class: "num" }, "Workspaces"), h("th", {}, "Joined"), h("th", {}, ""))),
+      h("tbody", {}, users.map((u) => h("tr", {}, h("td", {}, u.email), h("td", { class: "num" }, u.workspaces), h("td", { class: "small muted" }, when(u.created_at)),
+        h("td", {}, u.is_admin ? h("span", { class: "badge" }, "Admin") : null))))))),
+    h("div", { class: "card" }, h("h2", {}, "Recent activity"), auditTable(entries.slice(0, 100))));
+}
+
+render();
