@@ -313,7 +313,7 @@ def draft_table_definition(db_path: Path, table: str, types: Dict[str, str]) -> 
 _MONEY_COLUMN = re.compile(r"amount|revenue|sales|total|value|turnover|takings|income")
 _COUNT_COLUMN = re.compile(r"qty|quantity|units|pieces|volume|count")
 _MONEY_WORDS = ["sales", "revenue", "takings", "turnover", "money", "income", "sell", "sold", "selling",
-                "make", "made", "earn", "earned"]
+                "make", "made", "earn", "earned", "earning", "earnings", "grossing"]
 _COUNT_WORDS = ["units", "quantity", "items", "pieces", "qty"]
 _DIMENSION_WORDS = [
     (re.compile(r"branch|store|shop|outlet|location"), ["branch", "store", "shop", "outlet", "location"]),

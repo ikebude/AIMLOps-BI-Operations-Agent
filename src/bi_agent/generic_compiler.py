@@ -34,6 +34,9 @@ _RANK_DESC = ("top", "highest", "most", "best", "biggest", "largest", "best sell
 _RANK_ASC = ("bottom", "lowest", "least", "worst", "smallest", "fewest")
 # "How many sales" counts rows when the matched measure is a money amount, not a quantity.
 _MONEY_HINTS = re.compile(r"amount|revenue|sales|value|price|cost|total|ngn|naira|usd|spend|paid")
+_RANK_WORD = r"top|bottom|highest|lowest|best|worst|biggest|largest|smallest|least|most|fewest"
+# Words that sit between a rank word and the thing ranked: "highest earning product".
+_RANK_FILLERS = {"selling", "earning", "grossing", "performing", "paying", "value", "valued", "moving"}
 _WORDS_TO_NUM = {"three": 3, "five": 5, "ten": 10, "two": 2, "four": 4, "six": 6, "seven": 7, "eight": 8, "nine": 9, "twenty": 20}
 
 
@@ -206,6 +209,41 @@ class GenericSemanticCompiler:
             return (f"{y}-01-01", f"{y + 1}-01-01"), None
         return None, None
 
+    def _rank_target(self, q: str) -> Optional[Tuple[int, int, Tuple[str, str, Dict[str, Any]]]]:
+        """(start, end, (table, key, entry)) of the dimension named right after a rank word."""
+        number = r"(?:(?:\d{1,3}|" + "|".join(_WORDS_TO_NUM) + r")\s+)?"
+        for m in re.finditer(rf"\b(?:{_RANK_WORD})\s+{number}", q):
+            pos = m.end()
+            # Skip "earning", "selling" and the like: "highest earning product".
+            while True:
+                word = re.match(r"([a-z]+)\s+", q[pos:])
+                if word and word.group(1) in _RANK_FILLERS:
+                    pos += word.end()
+                    continue
+                break
+            best = None
+            for table, t in self.tables.items():
+                for key, entry in (t.get("dimensions") or {}).items():
+                    for name in _names(entry, key):
+                        if re.match(re.escape(name) + r"(?![a-z0-9])", q[pos:]):
+                            if best is None or len(name) > best[1] - best[0]:
+                                best = (pos, pos + len(name), (table, key, entry))
+                            break
+            if best:
+                return best
+        return None
+
+    @staticmethod
+    def _prefer_named_measure(q: str, measures: List[Tuple[str, str, Dict[str, Any], int]]) -> List[Tuple[str, str, Dict[str, Any], int]]:
+        """'... by sales' or 'in terms of units' names the measure; put it first."""
+        for lead in re.finditer(r"\b(?:by|in terms of|measured by|based on)\s+", q):
+            rest = q[lead.end():]
+            for item in measures:
+                _, key, entry, _ = item
+                if any(re.match(re.escape(n) + r"(?![a-z0-9])", rest) for n in _names(entry, key)):
+                    return [item] + [x for x in measures if x is not item]
+        return measures
+
     # ---- compile ---------------------------------------------------------------------------
     def compile(self, question: str) -> str:
         raw = SemanticPatternCompiler._detect_adversarial_or_raw_sql(question)
@@ -215,7 +253,14 @@ class GenericSemanticCompiler:
             return NOT_UNDERSTOOD
         q = " ".join(question.strip().lower().replace("?", " ").split())
 
-        measures = self._find(q, "measures")
+        # "Top 5 items by sales": the word after the rank (and its number) is what gets ranked,
+        # so it can't also be the measure, even when "items" is a synonym for quantity.
+        rank_target = self._rank_target(q)
+        q_measures = q
+        if rank_target:
+            start, end, _ = rank_target
+            q_measures = q[:start] + " " * (end - start) + q[end:]
+        measures = self._prefer_named_measure(q, self._find(q_measures, "measures"))
         dimensions = self._find(q, "dimensions")
         wants_count = any(w in q for w in _COUNT_WORDS)
 
@@ -241,8 +286,11 @@ class GenericSemanticCompiler:
             time_grain = "month"
         elif re.search(r"\b(by|per|each)\s+year\b|\byearly\b|\bannual(ly)?\b", q):
             time_grain = "year"
+        if rank_target and rank_target[2][0] == table:
+            _, d_key, d_entry = rank_target[2]
+            group_col, group_label = d_entry["column"], d_key
         for d_table, d_key, d_entry, _ in dimensions:
-            if d_table != table:
+            if d_table != table or group_col:
                 continue
             for name in _names(d_entry, d_key):
                 if re.search(
@@ -259,7 +307,7 @@ class GenericSemanticCompiler:
         elif any(_phrase_in(w, q) for w in _RANK_ASC):
             rank_dir = "ASC"
         top_n: Optional[int] = None
-        m = re.search(r"\b(?:top|bottom)\s+(\d{1,3}|" + "|".join(_WORDS_TO_NUM) + r")\b", q)
+        m = re.search(rf"\b(?:{_RANK_WORD})\s+(\d{{1,3}}|" + "|".join(_WORDS_TO_NUM) + r")\b", q)
         if m:
             raw_n = m.group(1)
             top_n = int(raw_n) if raw_n.isdigit() else _WORDS_TO_NUM[raw_n]
@@ -270,6 +318,14 @@ class GenericSemanticCompiler:
                 if d_table == table:
                     group_col, group_label = d_entry["column"], d_key
                     break
+
+        # "Top 3 branches" ranks by money when no measure is named.
+        if not measures and not wants_count and rank_dir and group_col:
+            table_measures = list((t.get("measures") or {}).items())
+            money = [kv for kv in table_measures if _MONEY_HINTS.search(str(kv[1].get("column", "")))]
+            if money or len(table_measures) == 1:
+                key, entry = (money or table_measures)[0]
+                measures = [(table, key, entry, 0)]
 
         # What to compute.
         money_measure = bool(measures) and bool(_MONEY_HINTS.search(str(measures[0][2].get("column", ""))))
