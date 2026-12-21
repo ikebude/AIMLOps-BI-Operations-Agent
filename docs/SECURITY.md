@@ -53,6 +53,10 @@ request and fails if any request fails or the slowest 5% of answers take longer 
 (`BI_AGENT_LOAD_P95_MS`). The numbers are in the CI run's notices and `reports/load_check.json`.
 They come from a shared CI machine, so read them as a trend.
 
+First run (Dec 21 2026, CI): one at a time, median 13.5 ms and slowest 5% 35.6 ms. With 8 callers at
+once, median 107 ms, slowest 5% 227 ms, about 70 answers a second, no errors. Answers come from the
+built-in compiler; questions that fall back to the AI model add that service's own time.
+
 ## Settings added in stage 6
 
 | Setting | Default | What it does |

@@ -138,7 +138,7 @@ pip install -r requirements.txt -c constraints.txt   # or: make install
 # 2. Run the 50-question benchmark and safety evaluation
 python -m src.bi_agent.evaluate
 
-# 3. Run the unit & integration test suite (168 tests, plus a browser test)
+# 3. Run the unit & integration test suite (186 tests, plus a browser test)
 pytest -v
 
 # 3b. Speed and load check on the real server (make load)
