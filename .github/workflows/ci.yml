@@ -100,3 +100,38 @@ jobs:
         run: |
           python -m src.bi_agent.seed
           pytest -q tests/e2e
+
+  docker:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Build the image
+        run: docker build -t bi-agent:ci .
+
+      - name: Start it and use it like a customer would
+        run: |
+          docker run -d --name bi -p 8000:8000 --read-only --tmpfs /tmp \
+            -e BI_AGENT_ADMIN_EMAILS=admin@example.com bi-agent:ci
+          for i in $(seq 1 60); do
+            if curl -fsS http://127.0.0.1:8000/health >/dev/null; then break; fi
+            sleep 1
+          done
+          curl -fsS http://127.0.0.1:8000/health
+          TOKEN_AND_WS=$(curl -fsS -X POST http://127.0.0.1:8000/v1/auth/signup \
+            -H "Content-Type: application/json" \
+            -d '{"email":"admin@example.com","password":"docker check password","workspace_name":"CI"}' \
+            | python3 -c 'import json,sys; d=json.load(sys.stdin); print(d["token"], d["workspace"]["id"])')
+          set -- $TOKEN_AND_WS
+          curl -fsS -X POST http://127.0.0.1:8000/v1/ask \
+            -H "Authorization: Bearer $1" -H "X-Workspace-Id: $2" -H "Content-Type: application/json" \
+            -d '{"question":"What was the total revenue in 2025?"}' \
+            | python3 -c 'import json,sys; d=json.load(sys.stdin); assert d["status"]=="ok", d; print("answer:", d["summary_text"][:120])'
+          curl -fsS -o /dev/null -w "web app: %{http_code}\n" http://127.0.0.1:8000/app/
+          docker exec bi python -m src.bi_agent.backup
+          echo "::notice::image size $(docker image inspect bi-agent:ci --format '{{.Size}}' | awk '{printf "%.0f MB", $1/1e6}')"
+
+      - name: Server log
+        if: always()
+        run: docker logs bi || true
