@@ -132,7 +132,7 @@ pip install -r requirements.txt -c constraints.txt   # or: make install
 # 2. Run the 50-question benchmark and safety evaluation
 python -m src.bi_agent.evaluate
 
-# 3. Run the unit & integration test suite (136 tests)
+# 3. Run the unit & integration test suite (157 tests)
 pytest -v
 
 # 4. Launch the FastAPI service (the API fails closed without a key)
