@@ -30,6 +30,8 @@ from src.bi_agent.sql_guard import SQLGuard
 
 TABLE = "shop_sales"
 QUESTIONS_PATH = ROOT_DIR / "config" / "own_data_questions.json"
+# Written after the stage 4 changes and NOT used to change the compiler: the honest number.
+UNSEEN_PATH = ROOT_DIR / "config" / "own_data_questions_unseen.json"
 
 PRODUCTS = [
     ("Garri", "Food", 2000),
@@ -92,8 +94,8 @@ def build(workdir: Path) -> Tuple[BIOperationsEngine, Path, Dict[str, Any]]:
     return engine, db_file, defs
 
 
-def run(output: Path | None = None) -> Dict[str, Any]:
-    questions = json.loads(QUESTIONS_PATH.read_text(encoding="utf-8"))
+def run(output: Path | None = None, questions_path: Path = QUESTIONS_PATH) -> Dict[str, Any]:
+    questions = json.loads(questions_path.read_text(encoding="utf-8"))
     with tempfile.TemporaryDirectory() as tmp:
         engine, db_file, defs = build(Path(tmp))
         results = []
@@ -127,8 +129,12 @@ def run(output: Path | None = None) -> Dict[str, Any]:
 
 
 if __name__ == "__main__":
-    s = run()
-    print(f"Own-data questions: {s['questions_correct']}/{s['questions_total']} ({s['accuracy_pct']}%)")
-    for r in s["results"]:
-        if not r["correct"]:
-            print(f"  miss {r['id']}: {r['question']!r} -> {r['status']}")
+    for label, path, out in (
+        ("Own-data questions (used while improving)", QUESTIONS_PATH, ROOT_DIR / "reports" / "own_data_eval.json"),
+        ("Own-data questions (unseen)", UNSEEN_PATH, ROOT_DIR / "reports" / "own_data_eval_unseen.json"),
+    ):
+        s = run(output=out, questions_path=path)
+        print(f"{label}: {s['questions_correct']}/{s['questions_total']} ({s['accuracy_pct']}%)")
+        for r in s["results"]:
+            if not r["correct"]:
+                print(f"  miss {r['id']}: {r['question']!r} -> {r['status']}")

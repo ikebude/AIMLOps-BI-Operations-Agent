@@ -54,6 +54,8 @@ jobs:
           import json
           d = json.load(open("reports/own_data_eval.json"))
           print(f"::notice::own-data questions {d['questions_correct']}/{d['questions_total']} ({d['accuracy_pct']}%)")
+          u = json.load(open("reports/own_data_eval_unseen.json"))
+          print(f"::notice::own-data unseen questions {u['questions_correct']}/{u['questions_total']} ({u['accuracy_pct']}%)")
           PY
 
       - name: Run pytest suite
