@@ -1,0 +1,13 @@
+# Caddy gets and renews the HTTPS certificate for your domain by itself.
+{$BI_AGENT_DOMAIN} {
+	encode zstd gzip
+	# Uploads can be up to 20 MB; refuse anything bigger before it reaches the app.
+	request_body {
+		max_size 21MB
+	}
+	reverse_proxy app:8000
+	log {
+		output stdout
+		format console
+	}
+}

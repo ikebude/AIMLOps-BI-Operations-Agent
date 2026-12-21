@@ -11,3 +11,4 @@ data/*.csv
 !data/README.md
 data/workspaces/
 reports/load_check.json
+deploy/.env
