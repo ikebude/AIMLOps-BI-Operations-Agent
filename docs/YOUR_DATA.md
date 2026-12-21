@@ -54,6 +54,12 @@ amount column, so "sales" finds it), change `agg` to `sum`, `avg`, `min` or `max
 entries, then send the whole document back with `PUT .../definitions`. Every column and table
 name is checked against the real data.
 
+The draft also suggests everyday words for common columns, each word on one column only:
+"sales", "revenue", "takings", "sold", "make" and "money" for the main amount; "units",
+"items" and "quantity" for a quantity column; "store", "shop" and "outlet" for a branch column;
+and the first word of a multi-word column name ("amount" for `amount_ngn`). Remove any that
+don't fit before confirming.
+
 ## 3. Confirm
 
 `POST /v1/workspaces/{id}/definitions/confirm`. From then on, questions in that workspace are
@@ -74,6 +80,19 @@ Examples that work once definitions are confirmed:
 the data, not today's date. A question it can't map gets a short list of what it can answer,
 never a guess. All SQL still goes through the read-only SQL guard, which only allows that
 workspace's own tables.
+
+## How well it understands
+
+`python -m src.bi_agent.own_data_eval` runs a shop file through this exact path (automatic
+draft, no manual edits) and scores two frozen question sets: 30 questions used while improving
+the compiler, and 20 newer questions in different wording that were not used to change it. At
+stage 4: 30/30 and **17/20 (85%)** on the unseen set; before stage 4 the first set scored 3/30.
+CI prints both every run. Both sets were written by the compiler's author, so a set written by
+someone else is the next honest test.
+
+With an AI provider configured (`BI_AGENT_PROVIDER=anthropic`, `openai` or `ollama`), questions
+the built-in compiler doesn't understand go to the model with this workspace's columns, words and
+values; its SQL goes through the same read-only guard.
 
 ## Demo data
 

@@ -103,3 +103,11 @@ def test_help_text_lists_the_workspace_terms(compiler: GenericSemanticCompiler) 
 
 def test_raw_sql_still_goes_to_the_guard(compiler: GenericSemanticCompiler) -> None:
     assert compiler.compile("DROP TABLE sales") == "DROP TABLE sales"
+
+
+def test_daily_trend_and_single_winner_superlatives(compiler: GenericSemanticCompiler) -> None:
+    assert compiler.compile("daily sales") == (
+        "SELECT sale_date AS day, SUM(amount) AS total_amount FROM sales GROUP BY sale_date ORDER BY day"
+    )
+    assert compiler.compile("best branch by revenue").endswith("ORDER BY total_amount DESC LIMIT 1")
+    assert compiler.compile("top products by revenue").endswith("ORDER BY total_amount DESC LIMIT 5")

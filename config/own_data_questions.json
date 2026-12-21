@@ -1,0 +1,152 @@
+[
+  {
+    "id": "O01",
+    "question": "How much did we sell in total?",
+    "reference_sql": "SELECT SUM(amount_ngn) FROM shop_sales"
+  },
+  {
+    "id": "O02",
+    "question": "Total sales by branch",
+    "reference_sql": "SELECT branch, SUM(amount_ngn) FROM shop_sales GROUP BY branch"
+  },
+  {
+    "id": "O03",
+    "question": "Which branch sold the most?",
+    "reference_sql": "SELECT branch, SUM(amount_ngn) AS v FROM shop_sales GROUP BY branch ORDER BY v DESC LIMIT 1"
+  },
+  {
+    "id": "O04",
+    "question": "Sales per category in March 2025",
+    "reference_sql": "SELECT category, SUM(amount_ngn) FROM shop_sales WHERE date_ >= '2025-03-01' AND date_ < '2025-04-01' GROUP BY category"
+  },
+  {
+    "id": "O05",
+    "question": "How many units of Garri did we sell?",
+    "reference_sql": "SELECT SUM(qty) FROM shop_sales WHERE product = 'Garri'"
+  },
+  {
+    "id": "O06",
+    "question": "Top 3 products by revenue",
+    "reference_sql": "SELECT product, SUM(amount_ngn) AS v FROM shop_sales GROUP BY product ORDER BY v DESC LIMIT 3"
+  },
+  {
+    "id": "O07",
+    "question": "Monthly sales",
+    "reference_sql": "SELECT substr(date_, 1, 7), SUM(amount_ngn) FROM shop_sales GROUP BY 1"
+  },
+  {
+    "id": "O08",
+    "question": "What were sales last month?",
+    "reference_sql": "SELECT SUM(amount_ngn) FROM shop_sales WHERE date_ >= '2025-05-01' AND date_ < '2025-06-01'"
+  },
+  {
+    "id": "O09",
+    "question": "Revenue in Q1 2025",
+    "reference_sql": "SELECT SUM(amount_ngn) FROM shop_sales WHERE date_ >= '2025-01-01' AND date_ < '2025-04-01'"
+  },
+  {
+    "id": "O10",
+    "question": "Average sale amount by branch",
+    "reference_sql": "SELECT branch, AVG(amount_ngn) FROM shop_sales GROUP BY branch"
+  },
+  {
+    "id": "O11",
+    "question": "How many transactions in Ikeja?",
+    "reference_sql": "SELECT COUNT(*) FROM shop_sales WHERE branch = 'Ikeja'"
+  },
+  {
+    "id": "O12",
+    "question": "Units sold by month in 2025",
+    "reference_sql": "SELECT substr(date_, 1, 7), SUM(qty) FROM shop_sales WHERE date_ >= '2025-01-01' AND date_ < '2026-01-01' GROUP BY 1"
+  },
+  {
+    "id": "O13",
+    "question": "Worst performing branch by sales this year",
+    "reference_sql": "SELECT branch, SUM(amount_ngn) AS v FROM shop_sales WHERE date_ >= '2025-01-01' AND date_ < '2026-01-01' GROUP BY branch ORDER BY v ASC LIMIT 1"
+  },
+  {
+    "id": "O14",
+    "question": "How many items did we sell last year?",
+    "reference_sql": "SELECT SUM(qty) FROM shop_sales WHERE date_ >= '2024-01-01' AND date_ < '2025-01-01'"
+  },
+  {
+    "id": "O15",
+    "question": "Sales by customer type",
+    "reference_sql": "SELECT customer_type, SUM(amount_ngn) FROM shop_sales GROUP BY customer_type"
+  },
+  {
+    "id": "O16",
+    "question": "Which category brought in the most money in 2024?",
+    "reference_sql": "SELECT category, SUM(amount_ngn) AS v FROM shop_sales WHERE date_ >= '2024-01-01' AND date_ < '2025-01-01' GROUP BY category ORDER BY v DESC LIMIT 1"
+  },
+  {
+    "id": "O17",
+    "question": "Bottom 2 products by quantity",
+    "reference_sql": "SELECT product, SUM(qty) AS v FROM shop_sales GROUP BY product ORDER BY v ASC LIMIT 2"
+  },
+  {
+    "id": "O18",
+    "question": "Total revenue for Abuja in February 2025",
+    "reference_sql": "SELECT SUM(amount_ngn) FROM shop_sales WHERE branch = 'Abuja' AND date_ >= '2025-02-01' AND date_ < '2025-03-01'"
+  },
+  {
+    "id": "O19",
+    "question": "Number of orders per branch",
+    "reference_sql": "SELECT branch, COUNT(*) FROM shop_sales GROUP BY branch"
+  },
+  {
+    "id": "O20",
+    "question": "Average quantity per sale",
+    "reference_sql": "SELECT AVG(qty) FROM shop_sales"
+  },
+  {
+    "id": "O21",
+    "question": "Sales trend by year",
+    "reference_sql": "SELECT substr(date_, 1, 4), SUM(amount_ngn) FROM shop_sales GROUP BY 1"
+  },
+  {
+    "id": "O22",
+    "question": "What did Ikeja make in January 2025?",
+    "reference_sql": "SELECT SUM(amount_ngn) FROM shop_sales WHERE branch = 'Ikeja' AND date_ >= '2025-01-01' AND date_ < '2025-02-01'"
+  },
+  {
+    "id": "O23",
+    "question": "Turnover by product last month",
+    "reference_sql": "SELECT product, SUM(amount_ngn) FROM shop_sales WHERE date_ >= '2025-05-01' AND date_ < '2025-06-01' GROUP BY product"
+  },
+  {
+    "id": "O24",
+    "question": "Sales by branch for the Drinks category",
+    "reference_sql": "SELECT branch, SUM(amount_ngn) FROM shop_sales WHERE category = 'Drinks' GROUP BY branch"
+  },
+  {
+    "id": "O25",
+    "question": "Takings in Port Harcourt last year",
+    "reference_sql": "SELECT SUM(amount_ngn) FROM shop_sales WHERE branch = 'Port Harcourt' AND date_ >= '2024-01-01' AND date_ < '2025-01-01'"
+  },
+  {
+    "id": "O26",
+    "question": "Which product sold the most units?",
+    "reference_sql": "SELECT product, SUM(qty) AS v FROM shop_sales GROUP BY product ORDER BY v DESC LIMIT 1"
+  },
+  {
+    "id": "O27",
+    "question": "Wholesale sales by month",
+    "reference_sql": "SELECT substr(date_, 1, 7), SUM(amount_ngn) FROM shop_sales WHERE customer_type = 'Wholesale' GROUP BY 1"
+  },
+  {
+    "id": "O28",
+    "question": "Daily sales in June 2025",
+    "reference_sql": "SELECT date_, SUM(amount_ngn) FROM shop_sales WHERE date_ >= '2025-06-01' AND date_ < '2025-07-01' GROUP BY date_"
+  },
+  {
+    "id": "O29",
+    "question": "Best selling category",
+    "reference_sql": "SELECT category, SUM(amount_ngn) AS v FROM shop_sales GROUP BY category ORDER BY v DESC LIMIT 1"
+  },
+  {
+    "id": "O30",
+    "question": "Count of sales by category in 2025",
+    "reference_sql": "SELECT category, COUNT(*) FROM shop_sales WHERE date_ >= '2025-01-01' AND date_ < '2026-01-01' GROUP BY category"
+  }
+]

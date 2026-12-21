@@ -186,3 +186,16 @@ def test_remove_demo_data_and_delete_dataset(client: TestClient) -> None:
     assert client.delete(f"/v1/workspaces/{ws}/datasets/sales", headers=_h(token)).status_code == 204
     assert client.get(f"/v1/workspaces/{ws}/definitions", headers=_h(token)).json()["tables"] == {}
     assert client.delete(f"/v1/workspaces/{ws}/datasets/sales", headers=_h(token)).status_code == 404
+
+
+def test_draft_suggests_everyday_words(client: TestClient) -> None:
+    token, ws = _signup(client, "ada@b.co")
+    _upload_csv(client, token, ws)
+    t = client.get(f"/v1/workspaces/{ws}/definitions", headers=_h(token)).json()["tables"]["sales"]
+    amount = t["measures"]["amount_ngn"]["synonyms"]
+    assert {"amount", "sales", "revenue", "sold"} <= set(amount)
+    assert {"units", "quantity", "items"} <= set(t["measures"]["qty"]["synonyms"])
+    assert "store" in t["dimensions"]["branch"]["synonyms"]
+    # Each word goes to one column only.
+    words = [w for kind in ("measures", "dimensions") for e in t[kind].values() for w in e["synonyms"]]
+    assert len(words) == len(set(words))

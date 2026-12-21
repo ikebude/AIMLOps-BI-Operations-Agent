@@ -47,6 +47,17 @@ jobs:
           PY
           git diff --stat -- reports/
 
+      - name: Own-data benchmark (30 frozen questions on an uploaded shop file)
+        run: |
+          python -m src.bi_agent.own_data_eval
+          python - <<'PY'
+          import json
+          d = json.load(open("reports/own_data_eval.json"))
+          print(f"::notice::own-data questions {d['questions_correct']}/{d['questions_total']} ({d['accuracy_pct']}%)")
+          u = json.load(open("reports/own_data_eval_unseen.json"))
+          print(f"::notice::own-data unseen questions {u['questions_correct']}/{u['questions_total']} ({u['accuracy_pct']}%)")
+          PY
+
       - name: Run pytest suite
         run: |
           pytest -q

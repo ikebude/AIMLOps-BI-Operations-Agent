@@ -1,0 +1,102 @@
+[
+  {
+    "id": "N01",
+    "question": "What's our total revenue?",
+    "reference_sql": "SELECT SUM(amount_ngn) FROM shop_sales"
+  },
+  {
+    "id": "N02",
+    "question": "Show me revenue for each store",
+    "reference_sql": "SELECT branch, SUM(amount_ngn) FROM shop_sales GROUP BY branch"
+  },
+  {
+    "id": "N03",
+    "question": "Which outlet made the least money in 2025?",
+    "reference_sql": "SELECT branch, SUM(amount_ngn) AS v FROM shop_sales WHERE date_ >= '2025-01-01' AND date_ < '2026-01-01' GROUP BY branch ORDER BY v ASC LIMIT 1"
+  },
+  {
+    "id": "N04",
+    "question": "How much Malt did we sell in Abuja?",
+    "reference_sql": "SELECT SUM(amount_ngn) FROM shop_sales WHERE product = 'Malt' AND branch = 'Abuja'"
+  },
+  {
+    "id": "N05",
+    "question": "Quantity sold per product this year",
+    "reference_sql": "SELECT product, SUM(qty) FROM shop_sales WHERE date_ >= '2025-01-01' AND date_ < '2026-01-01' GROUP BY product"
+  },
+  {
+    "id": "N06",
+    "question": "Give me the top 5 items by sales in April 2025",
+    "reference_sql": "SELECT product, SUM(amount_ngn) AS v FROM shop_sales WHERE date_ >= '2025-04-01' AND date_ < '2025-05-01' GROUP BY product ORDER BY v DESC LIMIT 5"
+  },
+  {
+    "id": "N07",
+    "question": "Revenue by month for Lekki",
+    "reference_sql": "SELECT substr(date_, 1, 7), SUM(amount_ngn) FROM shop_sales WHERE branch = 'Lekki' GROUP BY 1"
+  },
+  {
+    "id": "N08",
+    "question": "How many sales did Household make last month?",
+    "reference_sql": "SELECT COUNT(*) FROM shop_sales WHERE category = 'Household' AND date_ >= '2025-05-01' AND date_ < '2025-06-01'"
+  },
+  {
+    "id": "N09",
+    "question": "Average units per transaction by category",
+    "reference_sql": "SELECT category, AVG(qty) FROM shop_sales GROUP BY category"
+  },
+  {
+    "id": "N10",
+    "question": "Income from walk-in customers in 2024",
+    "reference_sql": "SELECT SUM(amount_ngn) FROM shop_sales WHERE customer_type = 'Walk-in' AND date_ >= '2024-01-01' AND date_ < '2025-01-01'"
+  },
+  {
+    "id": "N11",
+    "question": "Sales in Q2 2025 by branch",
+    "reference_sql": "SELECT branch, SUM(amount_ngn) FROM shop_sales WHERE date_ >= '2025-04-01' AND date_ < '2025-07-01' GROUP BY branch"
+  },
+  {
+    "id": "N12",
+    "question": "What was the highest earning product last year?",
+    "reference_sql": "SELECT product, SUM(amount_ngn) AS v FROM shop_sales WHERE date_ >= '2024-01-01' AND date_ < '2025-01-01' GROUP BY product ORDER BY v DESC LIMIT 1"
+  },
+  {
+    "id": "N13",
+    "question": "Total qty of Bottled Water",
+    "reference_sql": "SELECT SUM(qty) FROM shop_sales WHERE product = 'Bottled Water'"
+  },
+  {
+    "id": "N14",
+    "question": "Number of wholesale orders by branch",
+    "reference_sql": "SELECT branch, COUNT(*) FROM shop_sales WHERE customer_type = 'Wholesale' GROUP BY branch"
+  },
+  {
+    "id": "N15",
+    "question": "Yearly turnover",
+    "reference_sql": "SELECT substr(date_, 1, 4), SUM(amount_ngn) FROM shop_sales GROUP BY 1"
+  },
+  {
+    "id": "N16",
+    "question": "Sales for Food in Port Harcourt this month",
+    "reference_sql": "SELECT SUM(amount_ngn) FROM shop_sales WHERE category = 'Food' AND branch = 'Port Harcourt' AND date_ >= '2025-06-01' AND date_ < '2025-07-01'"
+  },
+  {
+    "id": "N17",
+    "question": "Which shop sold the most Rice 50kg?",
+    "reference_sql": "SELECT branch, SUM(amount_ngn) AS v FROM shop_sales WHERE product = 'Rice 50kg' GROUP BY branch ORDER BY v DESC LIMIT 1"
+  },
+  {
+    "id": "N18",
+    "question": "Lowest 3 products by units in 2025",
+    "reference_sql": "SELECT product, SUM(qty) AS v FROM shop_sales WHERE date_ >= '2025-01-01' AND date_ < '2026-01-01' GROUP BY product ORDER BY v ASC LIMIT 3"
+  },
+  {
+    "id": "N19",
+    "question": "How much money came from Drinks?",
+    "reference_sql": "SELECT SUM(amount_ngn) FROM shop_sales WHERE category = 'Drinks'"
+  },
+  {
+    "id": "N20",
+    "question": "Monthly units for Coke 50cl in 2025",
+    "reference_sql": "SELECT substr(date_, 1, 7), SUM(qty) FROM shop_sales WHERE product = 'Coke 50cl' AND date_ >= '2025-01-01' AND date_ < '2026-01-01' GROUP BY 1"
+  }
+]

@@ -28,7 +28,9 @@ DEFAULT_TOP_N = 5
 MAX_TOP_N = 100
 
 _COUNT_WORDS = ("how many", "number of", "count of", "count ")
-_RANK_DESC = ("top", "highest", "most", "best", "biggest", "largest")
+# "Best", "worst", "most" and the like name one winner unless a number is given.
+_SUPERLATIVES = ("highest", "most", "best", "biggest", "largest", "lowest", "least", "worst", "smallest", "fewest")
+_RANK_DESC = ("top", "highest", "most", "best", "biggest", "largest", "best selling", "best-selling")
 _RANK_ASC = ("bottom", "lowest", "least", "worst", "smallest", "fewest")
 # "How many sales" counts rows when the matched measure is a money amount, not a quantity.
 _MONEY_HINTS = re.compile(r"amount|revenue|sales|value|price|cost|total|ngn|naira|usd|spend|paid")
@@ -99,6 +101,30 @@ class GenericSemanticCompiler:
             f"totals and averages of: {m_text}; broken down by: {d_text}; and by month or year. "
             "For example: \"Total sales by branch in March 2025\" or \"Top 5 products by quantity last month\"."
         )
+
+    def llm_schema_text(self) -> str:
+        """Describe the confirmed tables for an AI model that writes the SQL instead."""
+        lines = [
+            "You write one read-only SQLite SELECT query for a business's own data.",
+            "Dates are text in YYYY-MM-DD form. Use only these tables and columns:",
+        ]
+        for table, t in self.tables.items():
+            cols = []
+            if t.get("date_column"):
+                cols.append(f"{t['date_column']} (date, latest {t.get('latest_date')})")
+            for key, m in (t.get("measures") or {}).items():
+                words = ", ".join([m.get("label", key)] + list(m.get("synonyms", []))[:6])
+                cols.append(f"{m['column']} (amount, usually {m.get('agg', 'sum')}; people say: {words})")
+            for key, d in (t.get("dimensions") or {}).items():
+                values = ", ".join(str(v) for v in (d.get("values") or [])[:12])
+                words = ", ".join([d.get("label", key)] + list(d.get("synonyms", []))[:4])
+                cols.append(f"{d['column']} (category; people say: {words}; values: {values})")
+            lines.append(f"- {table}: " + "; ".join(cols))
+        lines.append(
+            "Measure 'this month', 'last month', 'this year' and 'last year' from the latest date, not today."
+        )
+        lines.append("Return ONLY the SQL, with no markdown fences or commentary.")
+        return "\n".join(lines)
 
     # ---- matching --------------------------------------------------------------------------
     def _find(self, q: str, kind: str) -> List[Tuple[str, str, Dict[str, Any], int]]:
@@ -209,7 +235,9 @@ class GenericSemanticCompiler:
         group_col: Optional[str] = None
         group_label: Optional[str] = None
         time_grain: Optional[str] = None
-        if re.search(r"\b(by|per|each)\s+month\b|\bmonthly\b|\bmonth by month\b", q):
+        if re.search(r"\b(by|per|each)\s+(day|date)\b|\bdaily\b|\bday by day\b", q):
+            time_grain = "day"
+        elif re.search(r"\b(by|per|each)\s+month\b|\bmonthly\b|\bmonth by month\b", q):
             time_grain = "month"
         elif re.search(r"\b(by|per|each)\s+year\b|\byearly\b|\bannual(ly)?\b", q):
             time_grain = "year"
@@ -279,7 +307,10 @@ class GenericSemanticCompiler:
 
         select: List[str] = []
         group: List[str] = []
-        if time_grain:
+        if time_grain == "day":
+            select.append(f"{date_col} AS day")
+            group.append(date_col)
+        elif time_grain:
             width = 7 if time_grain == "month" else 4
             select.append(f"substr({date_col}, 1, {width}) AS {time_grain}")
             group.append(f"substr({date_col}, 1, {width})")
@@ -295,7 +326,8 @@ class GenericSemanticCompiler:
             sql += " GROUP BY " + ", ".join(group)
         if group_col and (rank_dir or top_n):
             sql += f" ORDER BY {value_name} {rank_dir or 'DESC'}"
-            n = top_n or (1 if re.search(r"\bwhich\b", q) else DEFAULT_TOP_N)
+            superlative = any(_phrase_in(w, q) for w in _SUPERLATIVES)
+            n = top_n or (1 if superlative or re.search(r"\bwhich\b", q) else DEFAULT_TOP_N)
             sql += f" LIMIT {n}"
         elif time_grain:
             sql += f" ORDER BY {time_grain}"
