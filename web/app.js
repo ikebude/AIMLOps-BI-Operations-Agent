@@ -473,7 +473,7 @@ function auditTable(entries) {
   return h("div", { class: "table-wrap" }, h("table", {},
     h("thead", {}, h("tr", {}, h("th", {}, "When"), h("th", {}, "What"), h("th", {}, "Details"), h("th", {}, "By user"))),
     h("tbody", {}, entries.map((e) => h("tr", {},
-      h("td", { class: "small muted" }, when(e.at)), h("td", { class: "mono" }, e.action), h("td", { class: "small" }, e.detail || ""), h("td", { class: "small muted" }, e.actor_user_id ?? "")))))));
+      h("td", { class: "small muted" }, when(e.at)), h("td", { class: "mono" }, e.action), h("td", { class: "small" }, e.detail || ""), h("td", { class: "small muted" }, e.actor_user_id ?? ""))))));
 }
 
 async function activityPage(main, ws) {

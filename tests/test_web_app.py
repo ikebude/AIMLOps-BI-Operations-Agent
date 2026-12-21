@@ -52,3 +52,20 @@ def test_api_responses_are_not_cached(tmp_path, monkeypatch) -> None:
     monkeypatch.setenv("BI_AGENT_WORKSPACE_DIR", str(tmp_path / "workspaces"))
     r = client.post("/v1/auth/login", json={"email": "nobody@example.com", "password": "wrong password!!"})
     assert r.headers["cache-control"] == "no-store"
+
+
+def test_scripts_parse_as_modules(tmp_path) -> None:
+    """Catch syntax errors before a browser does (skipped where Node isn't installed)."""
+    import shutil
+    import subprocess
+
+    import pytest
+
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("node not installed")
+    for path in Path(WEB_DIR).glob("*.js"):
+        copy = tmp_path / (path.stem + ".mjs")
+        copy.write_text(path.read_text(encoding="utf-8"), encoding="utf-8")
+        result = subprocess.run([node, "--check", str(copy)], capture_output=True, text=True)
+        assert result.returncode == 0, f"{path.name}: {result.stderr}"
