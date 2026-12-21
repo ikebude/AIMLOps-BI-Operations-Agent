@@ -21,7 +21,7 @@ from src.bi_agent.accounts import (
     AccountError,
     User,
 )
-from src.bi_agent import datasets
+from src.bi_agent import datasets, sheets
 from src.bi_agent.datasets import DatasetError
 from src.bi_agent.engine import BIOperationsEngine
 from src.bi_agent.monitor import KPIAnomalyMonitor
@@ -413,12 +413,16 @@ async def _read_limited(request: Request) -> bytes:
     return b"".join(chunks)
 
 
-def _ingest(workspace_id: str, name: str, content: bytes, content_type: str) -> Dict[str, Any]:
+def _ingest(
+    workspace_id: str, name: str, content: bytes, content_type: str, source: Optional[Dict[str, Any]] = None
+) -> Dict[str, Any]:
     data_dir, db_file = _workspace_files(workspace_id)
     frame = datasets.parse_upload(content, content_type)
     typed, types = datasets.infer_types(frame)
     stored = datasets.store_table(db_file, name, typed, types)
-    defs = datasets.draft_after_upload(data_dir, db_file, stored["table"], types)
+    # An upload replaces any earlier Google Sheets link for this name; an import records it.
+    sheets.record_source(data_dir, stored["table"], source)
+    defs = datasets.update_definitions_after_load(data_dir, db_file, stored["table"], types)
     get_runtime().invalidate(workspace_id)
     stored["definitions_status"] = defs["status"]
     return stored
@@ -440,7 +444,8 @@ async def upload_dataset(
 @app.get("/v1/workspaces/{workspace_id}/datasets")
 def list_datasets(workspace_id: str, user: User = Depends(require_user)) -> Dict[str, Any]:
     _member_role(user, workspace_id)
-    _, db_file = _workspace_files(workspace_id)
+    data_dir, db_file = _workspace_files(workspace_id)
+    sources = sheets.load_sources(data_dir)
     out = []
     for table in datasets.list_tables(db_file):
         cols = datasets.table_columns(db_file, table)
@@ -450,6 +455,7 @@ def list_datasets(workspace_id: str, user: User = Depends(require_user)) -> Dict
                 "rows": cols[0]["rows"] if cols else 0,
                 "columns": [c["name"] for c in cols],
                 "demo": table in datasets.DEMO_TABLES,
+                "source": sources.get(table, {"type": "demo" if table in datasets.DEMO_TABLES else "upload"}),
             }
         )
     return {"datasets": out}
@@ -461,6 +467,7 @@ def delete_dataset(workspace_id: str, name: str, user: User = Depends(require_us
     data_dir, db_file = _workspace_files(workspace_id)
     datasets.drop_table(db_file, name)
     datasets.forget_table(data_dir, name)
+    sheets.record_source(data_dir, name, None)
     get_runtime().invalidate(workspace_id)
     get_control_plane().log(user, workspace_id, "dataset.delete", name)
 
@@ -502,3 +509,39 @@ def confirm_definitions(workspace_id: str, user: User = Depends(require_user)) -
     get_runtime().invalidate(workspace_id)
     get_control_plane().log(user, workspace_id, "definitions.confirm", None)
     return defs
+
+
+class SheetImport(BaseModel):
+    url: str = Field(..., max_length=2000, description="Google Sheets link shared as 'Anyone with the link can view'")
+
+
+def _import_sheet(workspace_id: str, name: str, sheet_id: str, gid: str) -> Dict[str, Any]:
+    content = sheets.download_sheet_csv(sheet_id, gid)
+    source = {"type": "google_sheet", "sheet_id": sheet_id, "gid": gid}
+    return _ingest(workspace_id, name, content, "text/csv", source=source)
+
+
+@app.post("/v1/workspaces/{workspace_id}/datasets/{name}/google-sheet", status_code=201)
+async def import_google_sheet(
+    workspace_id: str, name: str, payload: SheetImport, user: User = Depends(require_user)
+) -> Dict[str, Any]:
+    """Import one tab of a Google Sheet (the tab in the link, or the first tab)."""
+    require_owner(workspace_id, user)
+    sheet_id, gid = sheets.parse_sheet_link(payload.url)
+    result = await run_in_threadpool(_import_sheet, workspace_id, name, sheet_id, gid)
+    get_control_plane().log(user, workspace_id, "dataset.import_sheet", f"{result['table']} ({result['rows']} rows)")
+    return result
+
+
+@app.post("/v1/workspaces/{workspace_id}/datasets/{name}/refresh")
+async def refresh_dataset(workspace_id: str, name: str, user: User = Depends(require_user)) -> Dict[str, Any]:
+    """Fetch a Google Sheets dataset again. Confirmed meanings stay if the columns still match."""
+    require_owner(workspace_id, user)
+    data_dir, _ = _workspace_files(workspace_id)
+    name = datasets.clean_identifier(name, fallback="data")
+    source = sheets.load_sources(data_dir).get(name)
+    if not source or source.get("type") != "google_sheet":
+        raise HTTPException(status_code=409, detail="Only datasets imported from Google Sheets can be refreshed.")
+    result = await run_in_threadpool(_import_sheet, workspace_id, name, source["sheet_id"], source["gid"])
+    get_control_plane().log(user, workspace_id, "dataset.refresh", f"{result['table']} ({result['rows']} rows)")
+    return result

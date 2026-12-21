@@ -400,3 +400,38 @@ def forget_table(data_dir: Path, table: str) -> None:
         if not defs["tables"]:
             defs["status"] = "none"
         save_definitions(data_dir, defs)
+
+
+def update_definitions_after_load(
+    data_dir: Path, db_path: Path, table: str, types: Dict[str, str]
+) -> Dict[str, Any]:
+    """After an upload or refresh: keep confirmed meanings when every column they use is still there.
+
+    Otherwise the table gets a fresh draft and the workspace goes back to draft.
+    """
+    defs = load_definitions(data_dir)
+    current = defs.get("tables", {}).get(table)
+    if defs.get("status") == "confirmed" and current:
+        used = {current.get("date_column")} if current.get("date_column") else set()
+        for kind in ("measures", "dimensions"):
+            used |= {item["column"] for item in (current.get(kind) or {}).values()}
+        if used.issubset(set(types)):
+            fresh = draft_table_definition(db_path, table, types)
+            current["rows"] = fresh["rows"]
+            if current.get("date_column"):
+                with sqlite3.connect(f"file:{db_path.as_posix()}?mode=ro", uri=True) as conn:
+                    current["latest_date"] = conn.execute(
+                        f"SELECT MAX({current['date_column']}) FROM {table}"
+                    ).fetchone()[0]
+            for item in (current.get("dimensions") or {}).values():
+                with sqlite3.connect(f"file:{db_path.as_posix()}?mode=ro", uri=True) as conn:
+                    item["values"] = [
+                        r[0]
+                        for r in conn.execute(
+                            f"SELECT {item['column']} FROM {table} WHERE {item['column']} IS NOT NULL "
+                            f"GROUP BY {item['column']} ORDER BY COUNT(*) DESC LIMIT {MAX_DIMENSION_VALUES}"
+                        )
+                    ]
+            save_definitions(data_dir, defs)
+            return defs
+    return draft_after_upload(data_dir, db_path, table, types)
