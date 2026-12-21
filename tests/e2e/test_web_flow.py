@@ -131,6 +131,7 @@ def test_forgot_password_link_from_email(server) -> None:
 
         page.goto(base + "/app/#/signin")
         page.get_by_role("link", name="Forgot your password?").click()
+        page.get_by_role("heading", name="Reset your password").wait_for()  # the sign-in page also has #email
         page.fill("#email", "bola@example.com")
         page.get_by_role("button", name="Send reset link").click()
         try:
@@ -155,6 +156,7 @@ def test_forgot_password_link_from_email(server) -> None:
         page.get_by_text("Your password is changed").wait_for()
 
         page.goto(base + "/app/#/signin")
+        page.get_by_role("heading", name="Sign in").wait_for()
         page.fill("#email", "bola@example.com")
         page.fill("#password", "a brand new passphrase")
         page.click("button[type=submit]")
