@@ -23,7 +23,7 @@ from src.bi_agent.accounts import (
     AccountError,
     User,
 )
-from src.bi_agent import billing, datasets, mail, ratelimit, sheets
+from src.bi_agent import billing, datasets, mail, own_monitor, ratelimit, sheets
 from src.bi_agent.bodylimit import BodySizeLimit
 from src.bi_agent.datasets import DatasetError
 from src.bi_agent.engine import BIOperationsEngine
@@ -190,15 +190,23 @@ def _get_components() -> tuple[RetailDatabase, BIOperationsEngine, KPIAnomalyMon
 
 
 def _require_retail_data(ctx: DataContext) -> None:
-    """KPI alerts and the digest still read the retail tables; uploaded data gets them later."""
+    """The retail monitor needs the demo tables; workspaces with confirmed meanings use their own."""
     if ctx.workspace_id is None:
         return
     db_file = workspace_data_dir(ctx.workspace_id) / "retail_ops.db"
     if not datasets.has_demo_data(db_file):
         raise HTTPException(
             status_code=409,
-            detail="KPI alerts and the weekly digest work on the demo data for now; they come to uploaded data in a later stage.",
+            detail="Confirm what your columns mean on the Column meanings page to get alerts and the weekly summary.",
         )
+
+
+def _own_definitions(ctx: DataContext) -> Optional[Dict[str, Any]]:
+    """A workspace's confirmed meanings, when it has them: alerts then run on its own data."""
+    if ctx.workspace_id is None:
+        return None
+    defs = datasets.load_definitions(workspace_data_dir(ctx.workspace_id))
+    return defs if defs.get("status") == "confirmed" else None
 
 
 def _components_for(ctx: DataContext) -> tuple[RetailDatabase, BIOperationsEngine, KPIAnomalyMonitor]:
@@ -263,6 +271,11 @@ def get_kpi_anomalies(
     lookback_days: int = Query(10, ge=1, le=28),
     ctx: DataContext = Depends(require_data_access),
 ) -> Dict[str, Any]:
+    own = _own_definitions(ctx)
+    if own is not None:
+        db_file = workspace_data_dir(ctx.workspace_id) / "retail_ops.db"  # type: ignore[arg-type]
+        alerts = own_monitor.detect(own, db_file)
+        return {"source": "your_data", "anomalies_count": len(alerts), "anomalies": alerts}
     _require_retail_data(ctx)
     db, _, _ = _components_for(ctx)
     mon = KPIAnomalyMonitor(db=db, window_days=28, z_threshold=z_threshold)
@@ -278,6 +291,11 @@ def get_kpi_anomalies(
 
 @app.get("/v1/digest/weekly")
 def get_weekly_digest(ctx: DataContext = Depends(require_data_access)) -> Dict[str, Any]:
+    own = _own_definitions(ctx)
+    if own is not None:
+        workspace = get_control_plane().get_workspace(ctx.workspace_id)  # type: ignore[arg-type]
+        db_file = workspace_data_dir(ctx.workspace_id) / "retail_ops.db"  # type: ignore[arg-type]
+        return {"source": "your_data", **own_monitor.weekly_digest(own, db_file, workspace.name if workspace else "")}
     _require_retail_data(ctx)
     _, _, monitor = _components_for(ctx)
     return monitor.generate_weekly_digest()
@@ -315,7 +333,23 @@ class SuspendRequest(BaseModel):
 
 
 def _user_out(user: User) -> Dict[str, Any]:
-    return {"id": user.id, "email": user.email, "is_admin": user.is_admin, "email_verified": user.email_verified}
+    return {
+        "id": user.id,
+        "email": user.email,
+        "is_admin": user.is_admin,
+        "email_verified": user.email_verified,
+        "weekly_digest": get_control_plane().wants_digest(user.id),
+    }
+
+
+class Preferences(BaseModel):
+    weekly_digest: bool
+
+
+@app.put("/v1/me/preferences")
+def set_preferences(payload: Preferences, user: User = Depends(require_user)) -> Dict[str, Any]:
+    get_control_plane().set_digest(user, payload.weekly_digest)
+    return {"weekly_digest": payload.weekly_digest}
 
 
 def _signup_open() -> bool:

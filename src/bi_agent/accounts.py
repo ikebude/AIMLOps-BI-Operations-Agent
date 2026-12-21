@@ -282,6 +282,8 @@ class ControlPlane:
             columns = {r["name"] for r in conn.execute("PRAGMA table_info(users)")}
             if "email_verified" not in columns:
                 conn.execute("ALTER TABLE users ADD COLUMN email_verified INTEGER NOT NULL DEFAULT 0")
+            if "weekly_digest" not in columns:
+                conn.execute("ALTER TABLE users ADD COLUMN weekly_digest INTEGER NOT NULL DEFAULT 1")
 
     @contextmanager
     def _conn(self) -> Iterator[sqlite3.Connection]:
@@ -510,6 +512,17 @@ class ControlPlane:
         if owners == 0:
             # Raising inside the transaction rolls the change back.
             raise AccountError("A workspace must keep at least one owner.", 409)
+
+    # ---- preferences -----------------------------------------------------------------------
+    def wants_digest(self, user_id: int) -> bool:
+        with self._conn() as conn:
+            row = conn.execute("SELECT weekly_digest FROM users WHERE id = ?", (int(user_id),)).fetchone()
+        return bool(row and row["weekly_digest"])
+
+    def set_digest(self, user: User, on: bool) -> None:
+        with self._conn() as conn:
+            conn.execute("UPDATE users SET weekly_digest = ? WHERE id = ?", (1 if on else 0, user.id))
+            self._audit(conn, "user.digest_on" if on else "user.digest_off", actor_user_id=user.id)
 
     # ---- one-time links: password reset, email check, invitations --------------------------
     @staticmethod

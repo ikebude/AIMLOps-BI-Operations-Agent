@@ -1,0 +1,102 @@
+[
+ {
+  "id": "R01",
+  "question": "How much money did we make in 2024?",
+  "reference_sql": "SELECT SUM(amount_ngn) FROM shop_sales WHERE date_ >= '2024-01-01' AND date_ < '2025-01-01'"
+ },
+ {
+  "id": "R02",
+  "question": "Revenue per branch last month",
+  "reference_sql": "SELECT branch, SUM(amount_ngn) FROM shop_sales WHERE date_ >= '2025-05-01' AND date_ < '2025-06-01' GROUP BY branch"
+ },
+ {
+  "id": "R03",
+  "question": "Which category sold the most units in 2024?",
+  "reference_sql": "SELECT category, SUM(qty) AS v FROM shop_sales WHERE date_ >= '2024-01-01' AND date_ < '2025-01-01' GROUP BY category ORDER BY v DESC LIMIT 1"
+ },
+ {
+  "id": "R04",
+  "question": "Top 3 products by quantity this year",
+  "reference_sql": "SELECT product, SUM(qty) AS v FROM shop_sales WHERE date_ >= '2025-01-01' AND date_ < '2026-01-01' GROUP BY product ORDER BY v DESC LIMIT 3"
+ },
+ {
+  "id": "R05",
+  "question": "How many units of Garri did we sell in 2025?",
+  "reference_sql": "SELECT SUM(qty) FROM shop_sales WHERE product = 'Garri' AND date_ >= '2025-01-01' AND date_ < '2026-01-01'"
+ },
+ {
+  "id": "R06",
+  "question": "Sales in Lekki in Q1 2025",
+  "reference_sql": "SELECT SUM(amount_ngn) FROM shop_sales WHERE branch = 'Lekki' AND date_ >= '2025-01-01' AND date_ < '2025-04-01'"
+ },
+ {
+  "id": "R07",
+  "question": "Monthly sales for Abuja in 2024",
+  "reference_sql": "SELECT substr(date_, 1, 7), SUM(amount_ngn) FROM shop_sales WHERE branch = 'Abuja' AND date_ >= '2024-01-01' AND date_ < '2025-01-01' GROUP BY substr(date_, 1, 7)"
+ },
+ {
+  "id": "R08",
+  "question": "What is the average sale amount?",
+  "reference_sql": "SELECT AVG(amount_ngn) FROM shop_sales"
+ },
+ {
+  "id": "R09",
+  "question": "Bottom 2 branches by revenue in June 2025",
+  "reference_sql": "SELECT branch, SUM(amount_ngn) AS v FROM shop_sales WHERE date_ >= '2025-06-01' AND date_ < '2025-07-01' GROUP BY branch ORDER BY v ASC LIMIT 2"
+ },
+ {
+  "id": "R10",
+  "question": "Total quantity sold to wholesale customers",
+  "reference_sql": "SELECT SUM(qty) FROM shop_sales WHERE customer_type = 'Wholesale'"
+ },
+ {
+  "id": "R11",
+  "question": "How many transactions happened in March 2025?",
+  "reference_sql": "SELECT COUNT(*) FROM shop_sales WHERE date_ >= '2025-03-01' AND date_ < '2025-04-01'"
+ },
+ {
+  "id": "R12",
+  "question": "Revenue by category for Port Harcourt",
+  "reference_sql": "SELECT category, SUM(amount_ngn) FROM shop_sales WHERE branch = 'Port Harcourt' GROUP BY category"
+ },
+ {
+  "id": "R13",
+  "question": "Which store earned the most last year?",
+  "reference_sql": "SELECT branch, SUM(amount_ngn) AS v FROM shop_sales WHERE date_ >= '2024-01-01' AND date_ < '2025-01-01' GROUP BY branch ORDER BY v DESC LIMIT 1"
+ },
+ {
+  "id": "R14",
+  "question": "Yearly revenue",
+  "reference_sql": "SELECT substr(date_, 1, 4), SUM(amount_ngn) FROM shop_sales GROUP BY substr(date_, 1, 4)"
+ },
+ {
+  "id": "R15",
+  "question": "Units sold per customer type in 2025",
+  "reference_sql": "SELECT customer_type, SUM(qty) FROM shop_sales WHERE date_ >= '2025-01-01' AND date_ < '2026-01-01' GROUP BY customer_type"
+ },
+ {
+  "id": "R16",
+  "question": "Top 5 products by revenue in Ikeja",
+  "reference_sql": "SELECT product, SUM(amount_ngn) AS v FROM shop_sales WHERE branch = 'Ikeja' GROUP BY product ORDER BY v DESC LIMIT 5"
+ },
+ {
+  "id": "R17",
+  "question": "What did Drinks bring in during May 2025?",
+  "reference_sql": "SELECT SUM(amount_ngn) FROM shop_sales WHERE category = 'Drinks' AND date_ >= '2025-05-01' AND date_ < '2025-06-01'"
+ },
+ {
+  "id": "R18",
+  "question": "Least popular product by units this year",
+  "reference_sql": "SELECT product, SUM(qty) AS v FROM shop_sales WHERE date_ >= '2025-01-01' AND date_ < '2026-01-01' GROUP BY product ORDER BY v ASC LIMIT 1"
+ },
+ {
+  "id": "R19",
+  "question": "Daily sales last month",
+  "reference_sql": "SELECT date_, SUM(amount_ngn) FROM shop_sales WHERE date_ >= '2025-05-01' AND date_ < '2025-06-01' GROUP BY date_"
+ },
+ {
+  "id": "R20",
+  "question": "How many sales did Lekki have in 2024?",
+  "reference_sql": "SELECT COUNT(*) FROM shop_sales WHERE branch = 'Lekki' AND date_ >= '2024-01-01' AND date_ < '2025-01-01'"
+ }
+]

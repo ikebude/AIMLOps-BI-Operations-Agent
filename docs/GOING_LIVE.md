@@ -64,7 +64,17 @@ To restore: stop the app, unpack an archive, and copy `control.db` and the `work
 into the `app-data` volume (`/var/lib/bi-agent`), then start the app again. Practise this once
 before you need it.
 
-## 5. Updates
+## 5. Weekly summary emails
+
+Owners of workspaces with confirmed column meanings can get a weekly summary: the last 7 days
+against the 7 before, the biggest movers, and unusual days. Each person can turn it off on "Your
+account". Send it every Monday morning from the server's crontab (needs the SMTP settings):
+
+```
+0 7 * * 1 cd /path/to/AIMLOps-BI-Operations-Agent && docker compose -f deploy/docker-compose.yml exec -T app python -m src.bi_agent.own_monitor send-digests
+```
+
+## 6. Updates
 
 ```bash
 git pull
@@ -73,13 +83,13 @@ docker compose -f deploy/docker-compose.yml --env-file deploy/.env up -d --build
 
 New database columns and tables are added automatically on start. Take a backup first.
 
-## 6. Keep an eye on it
+## 7. Keep an eye on it
 
 - `https://<your domain>/health` answers `{"status": "ok", ...}`. Point a free uptime checker at it.
 - `docker compose -f deploy/docker-compose.yml logs -f app` shows the server log.
 - The Admin page shows workspaces, people, plans, emails and recent activity.
 
-## 7. Before charging money
+## 8. Before charging money
 
 - Terms of service, a privacy policy and a refund policy on your website.
 - Real prices in `deploy/.env`.
