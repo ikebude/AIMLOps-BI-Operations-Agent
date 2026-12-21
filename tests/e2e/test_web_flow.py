@@ -73,7 +73,15 @@ def test_sign_up_upload_confirm_ask(server) -> None:
         page.on("pageerror", lambda e: errors.append(str(e)))
         page.on("console", lambda m: errors.append(m.text) if m.type == "error" else None)
 
+        page.on("console", lambda m: print(f"[console {m.type}] {m.text}"))
+        page.on("requestfailed", lambda r: errors.append(f"request failed: {r.url} {r.failure}"))
+        page.on("response", lambda r: print(f"[{r.status}] {r.url} {r.headers.get('content-type')}"))
         page.goto(base + "/app/#/signup")
+        try:
+            page.wait_for_selector("#company", timeout=15000)
+        except Exception:
+            print(page.content())
+            raise AssertionError(f"sign-up form never appeared; page errors: {errors}")
         page.fill("#company", "Ada Stores")
         page.fill("#email", "ada@example.com")
         page.fill("#password", "correct horse battery")
