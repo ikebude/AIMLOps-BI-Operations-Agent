@@ -23,6 +23,8 @@ third-party penetration test. Get one before taking paying customers.
 | Browser attacks (XSS, clickjacking) | Inject script through a dataset or a question | Content-Security-Policy with no inline scripts or styles; the page never uses `innerHTML`; framing refused | `test_web_app.py`, browser test |
 | CSRF | Trick a signed-in browser into calling the API | Sign-in travels in the `Authorization` header, not a cookie, so other sites can't send it | design |
 | Transport | Downgrade to plain http | **New:** `Strict-Transport-Security` and `Cross-Origin-Opener-Policy` headers | `test_security.py` |
+| Password reset links | Guess, reuse or keep old links | 32 random bytes, stored hashed, one hour, one use, only the newest works; a reset signs out every device | `test_email_flows.py` |
+| Admins reading links | A platform admin opens someone's reset email | The admin page shows recipients and status only; bodies are cleared once sent | `test_email_flows.py` |
 | Error pages | Learn file paths or code from errors | Errors return short messages, not tracebacks | `test_security.py` |
 | Supply chain | Swap a dependency or a CI action | Exact versions in `constraints.txt`; CI actions pinned by commit; CI can only read the repo | CI file |
 
@@ -31,9 +33,10 @@ third-party penetration test. Get one before taking paying customers.
 These are known and accepted for now. Each has a stage or a setting that closes it.
 
 1. **Sign-up says when an email already has an account.** This lets someone check whether an
-   address is registered. The new per-address limit slows that down. Email verification (stage 7)
-   lets the message become the same for both cases.
-2. **Nobody proves they own the email they sign up with yet.** Stage 7 adds verification.
+   address is registered. The per-address limit slows that down. "Forgot password" answers the
+   same either way (stage 7a).
+2. **Email confirmation is offered but not required.** Stage 7a sends a confirmation link and
+   shows the status; billing (stage 7b) can require it.
 3. **Limits are counted inside one API process.** Run one process (it handles the load check below
    comfortably), or move the counters to Redis before running several behind a load balancer.
 4. **Behind a reverse proxy**, set `BI_AGENT_TRUST_PROXY=1` so limits count the real visitor's
