@@ -23,7 +23,7 @@ from src.bi_agent.accounts import (
     AccountError,
     User,
 )
-from src.bi_agent import datasets, mail, ratelimit, sheets
+from src.bi_agent import billing, datasets, mail, ratelimit, sheets
 from src.bi_agent.bodylimit import BodySizeLimit
 from src.bi_agent.datasets import DatasetError
 from src.bi_agent.engine import BIOperationsEngine
@@ -251,6 +251,8 @@ def ask_question(
     ratelimit.enforce(ratelimit.ASK_WORKSPACE_LIMIT, ctx.workspace_id or "shared-demo")
     if not payload.question or not payload.question.strip():
         raise HTTPException(status_code=400, detail="Question must not be empty.")
+    if ctx.workspace_id:
+        billing.count_question(get_control_plane(), ctx.workspace_id)
     _, engine, _ = _components_for(ctx)
     return engine.ask(payload.question)
 
@@ -469,6 +471,8 @@ def add_member(workspace_id: str, payload: MemberAdd, user: User = Depends(requi
     if payload.role not in ROLES:
         raise HTTPException(status_code=422, detail=f"Role must be one of: {', '.join(ROLES)}")
     control = get_control_plane()
+    if payload.email.strip().lower() not in {m["email"] for m in control.members(workspace_id)}:
+        billing.check_members(control, workspace_id)
     try:
         added = control.add_member(user, workspace_id, payload.email, payload.role)
         return {"status": "added", **added}
@@ -536,7 +540,23 @@ def workspace_audit(workspace_id: str, user: User = Depends(require_user)) -> Di
 
 @app.get("/v1/admin/workspaces")
 def admin_workspaces(_: User = Depends(require_admin)) -> Dict[str, Any]:
-    return {"workspaces": get_control_plane().admin_list_workspaces()}
+    control = get_control_plane()
+    rows = control.admin_list_workspaces()
+    for row in rows:
+        sub = billing.subscription(control, row["id"])
+        row["plan"], row["plan_ends"] = sub["plan"], sub["current_period_end"]
+    return {"workspaces": rows}
+
+
+class PlanGrant(BaseModel):
+    plan: str = Field(..., max_length=20)
+    days: int = Field(30, ge=0, le=3660)
+
+
+@app.post("/v1/admin/workspaces/{workspace_id}/plan")
+def admin_set_plan(workspace_id: str, payload: PlanGrant, admin: User = Depends(require_admin)) -> Dict[str, Any]:
+    """Give a plan by hand (pilots, bank transfers). Recorded in the audit log."""
+    return billing.admin_set_plan(get_control_plane(), admin, workspace_id, payload.plan, payload.days)
 
 
 @app.get("/v1/admin/users")
@@ -589,6 +609,10 @@ def _ingest(
     workspace_id: str, name: str, content: bytes, content_type: str, source: Optional[Dict[str, Any]] = None
 ) -> Dict[str, Any]:
     data_dir, db_file = _workspace_files(workspace_id)
+    own_tables = [t for t in datasets.list_tables(db_file) if t not in datasets.DEMO_TABLES]
+    billing.check_dataset(
+        get_control_plane(), workspace_id, own_tables, datasets.clean_identifier(name, fallback="data"), len(content)
+    )
     frame = datasets.parse_upload(content, content_type)
     typed, types = datasets.infer_types(frame)
     stored = datasets.store_table(db_file, name, typed, types)
@@ -720,3 +744,48 @@ async def refresh_dataset(workspace_id: str, name: str, user: User = Depends(req
     result = await run_in_threadpool(_import_sheet, workspace_id, name, source["sheet_id"], source["gid"])
     get_control_plane().log(user, workspace_id, "dataset.refresh", f"{result['table']} ({result['rows']} rows)")
     return result
+
+
+# ---- Plans and payments ------------------------------------------------------------------
+
+
+class CheckoutRequest(BaseModel):
+    plan: str = Field(..., max_length=20)
+
+
+class VerifyRequest(BaseModel):
+    reference: str = Field(..., max_length=60)
+
+
+@app.get("/v1/workspaces/{workspace_id}/billing")
+def billing_status(workspace_id: str, user: User = Depends(require_user)) -> Dict[str, Any]:
+    role = _member_role(user, workspace_id)
+    return billing.status(get_control_plane(), workspace_id, include_payments=role == "owner")
+
+
+@app.post("/v1/workspaces/{workspace_id}/billing/checkout")
+async def billing_checkout(workspace_id: str, payload: CheckoutRequest, user: User = Depends(require_user)) -> Dict[str, Any]:
+    """Start a Paystack payment. The browser is sent to Paystack's checkout page to pay."""
+    require_owner(workspace_id, user)
+    callback = f"{mail.public_url()}/app/#/billing"
+    return await run_in_threadpool(
+        billing.start_checkout, get_control_plane(), user, workspace_id, payload.plan, callback
+    )
+
+
+@app.post("/v1/workspaces/{workspace_id}/billing/verify")
+async def billing_verify(workspace_id: str, payload: VerifyRequest, user: User = Depends(require_user)) -> Dict[str, Any]:
+    require_owner(workspace_id, user)
+    return await run_in_threadpool(billing.verify_payment, get_control_plane(), workspace_id, payload.reference)
+
+
+@app.post("/v1/billing/paystack/webhook", include_in_schema=False)
+async def paystack_webhook(request: Request) -> Dict[str, Any]:
+    """Paystack calls this after a payment. The signature proves the call came from Paystack."""
+    raw = await request.body()
+    ok = await run_in_threadpool(
+        billing.handle_webhook, get_control_plane(), raw, request.headers.get("x-paystack-signature", "")
+    )
+    if not ok:
+        raise HTTPException(status_code=401, detail="Bad signature")
+    return {"received": True}
