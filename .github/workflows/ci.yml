@@ -50,3 +50,30 @@ jobs:
       - name: Run pytest suite
         run: |
           pytest -q
+
+  browser:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+          cache: "pip"
+          cache-dependency-path: |
+            requirements.txt
+            constraints.txt
+
+      - name: Install dependencies and Chromium
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt -c constraints.txt
+          pip install playwright==1.66.1
+          python -m playwright install --with-deps chromium
+
+      - name: Browser test of the web app
+        run: |
+          python -m src.bi_agent.seed
+          pytest -q tests/e2e
