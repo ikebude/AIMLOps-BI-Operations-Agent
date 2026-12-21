@@ -147,7 +147,7 @@ def test_weekly_emails_go_to_owners_who_want_them(client: TestClient) -> None:
     with get_control_plane()._conn() as conn:
         rows = conn.execute("SELECT to_email, subject, body FROM outbox WHERE subject LIKE 'Weekly%'").fetchall()
     assert [r["to_email"] for r in rows] == ["ada@b.co"]
-    assert "Sales" in rows[0]["body"] and "Your account" in rows[0]["body"]
+    assert "₦" in rows[0]["body"] and "Unusual days" in rows[0]["body"] and "Your account" in rows[0]["body"]
 
     off = client.put("/v1/me/preferences", json={"weekly_digest": False}, headers={"Authorization": f"Bearer {owner['token']}"})
     assert off.status_code == 200
