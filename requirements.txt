@@ -1,6 +1,6 @@
 # Runtime and test dependencies. Ranges here; exact versions live in constraints.txt,
 # which CI and `make install` use so every run gets the same packages.
-numpy>=1.26,<3
+numpy>=2.5.5,<3
 pandas>=2.0,<3
 PyYAML>=6.0,<7
 matplotlib>=3.7,<4
