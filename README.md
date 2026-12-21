@@ -113,6 +113,12 @@ Latency is machine-dependent; the figures above were measured on the run that pr
 
 ---
 
+## Web app
+
+Run the API (`make api`) and open http://127.0.0.1:8000/app/ to sign up, upload data, confirm what the columns mean, ask questions with charts, manage the team and API keys, and (for platform admins) see every workspace. It is plain HTML, CSS and JavaScript served by the API itself: no build step, no outside scripts or fonts, and a strict Content-Security-Policy. The Streamlit page (`make app`) stays as a quick demo of the shared retail data.
+
+---
+
 ## Accounts and workspaces
 
 The API now has sign-up, sign-in, workspaces with their own database, owner and analyst roles, workspace API keys and a platform admin console. See [`docs/ACCOUNTS.md`](docs/ACCOUNTS.md).
