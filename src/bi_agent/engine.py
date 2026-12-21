@@ -961,7 +961,7 @@ class BIOperationsEngine:
                 "sql": None,
                 "rows": [],
                 "columns": [],
-                "summary_text": NOT_UNDERSTOOD_MESSAGE,
+                "summary_text": getattr(self.compiler, "not_understood_message", NOT_UNDERSTOOD_MESSAGE),
                 "chart_spec": {"type": "none", "x": None, "y": None},
                 "latency_ms": round((time.perf_counter() - t0) * 1000.0, 3),
                 "safe": True,

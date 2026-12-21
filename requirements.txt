@@ -10,6 +10,7 @@ uvicorn>=0.22
 streamlit>=1.28,<2
 httpx>=0.24
 pytest>=7.4
+openpyxl>=3.1,<4
 # The SQL guard's safety depends on how sqlglot parses SQL, so it stays on one exact
 # version. Change it only in its own pull request, with the guard's red-team tests re-run.
 sqlglot==30.25.0

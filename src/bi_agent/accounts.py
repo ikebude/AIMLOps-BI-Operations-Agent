@@ -252,6 +252,10 @@ class ControlPlane:
             (time.time(), actor_user_id, workspace_id, action, detail),
         )
 
+    def log(self, actor: User, workspace_id: Optional[str], action: str, detail: Optional[str]) -> None:
+        with self._conn() as conn:
+            self._audit(conn, action, actor.id, workspace_id, detail)
+
     def audit_entries(self, workspace_id: Optional[str] = None, limit: int = 200) -> List[Dict[str, Any]]:
         sql = "SELECT at, actor_user_id, workspace_id, action, detail FROM audit_log"
         params: tuple = ()
