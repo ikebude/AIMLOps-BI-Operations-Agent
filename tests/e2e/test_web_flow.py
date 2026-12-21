@@ -133,7 +133,12 @@ def test_forgot_password_link_from_email(server) -> None:
         page.get_by_role("link", name="Forgot your password?").click()
         page.fill("#email", "bola@example.com")
         page.get_by_role("button", name="Send reset link").click()
-        page.get_by_text("a link to reset the password is on its way").wait_for()
+        try:
+            page.get_by_text("a link to reset the password is on its way").wait_for(timeout=15000)
+        except Exception:
+            print(page.url)
+            print(page.inner_text("body"))
+            raise AssertionError(f"no confirmation shown; page errors: {errors}")
 
         with sqlite3.connect(tmp / "control.db") as conn:
             body = conn.execute(
