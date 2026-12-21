@@ -62,6 +62,18 @@ jobs:
         run: |
           pytest -q
 
+      - name: Speed and load check (real server, 200 questions from 8 callers)
+        run: |
+          python -m src.bi_agent.load_check
+          python - <<'PY'
+          import json
+          d = json.load(open("reports/load_check.json"))
+          a, b = d["one_at_a_time"], d["at_the_same_time"]
+          print(f"::notice::one at a time: median {a['median_ms']} ms, p95 {a['p95_ms']} ms; "
+                f"8 at once: median {b['median_ms']} ms, p95 {b['p95_ms']} ms, {b['answers_per_second']} answers/s, "
+                f"errors {a['errors'] + b['errors']}")
+          PY
+
   browser:
     runs-on: ubuntu-latest
     steps:
