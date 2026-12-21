@@ -113,6 +113,31 @@ CREATE TABLE IF NOT EXISTS outbox (
     sent_at REAL,
     last_error TEXT
 );
+CREATE TABLE IF NOT EXISTS subscriptions (
+    workspace_id TEXT PRIMARY KEY REFERENCES workspaces(id) ON DELETE CASCADE,
+    plan TEXT NOT NULL,
+    current_period_end REAL,
+    source TEXT,
+    updated_at REAL NOT NULL
+);
+CREATE TABLE IF NOT EXISTS usage (
+    workspace_id TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+    month TEXT NOT NULL,
+    questions INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (workspace_id, month)
+);
+CREATE TABLE IF NOT EXISTS payments (
+    reference TEXT PRIMARY KEY,
+    workspace_id TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+    plan TEXT NOT NULL,
+    amount_kobo INTEGER NOT NULL,
+    status TEXT NOT NULL,
+    detail TEXT,
+    created_by INTEGER REFERENCES users(id) ON DELETE SET NULL,
+    created_at REAL NOT NULL,
+    paid_at REAL
+);
+CREATE INDEX IF NOT EXISTS idx_payments_ws ON payments(workspace_id, created_at);
 CREATE INDEX IF NOT EXISTS idx_tokens_purpose ON one_time_tokens(purpose, workspace_id);
 CREATE INDEX IF NOT EXISTS idx_outbox_pending ON outbox(sent_at);
 CREATE INDEX IF NOT EXISTS idx_sessions_user ON sessions(user_id);
