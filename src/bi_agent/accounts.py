@@ -34,6 +34,10 @@ MAX_PASSWORD_LEN = 256
 MAX_NAME_LEN = 80
 LOGIN_MAX_FAILURES = 5
 LOGIN_WINDOW_SECONDS = 15 * 60
+RESET_TTL_SECONDS = 60 * 60
+VERIFY_TTL_SECONDS = 48 * 3600
+INVITE_TTL_SECONDS = 7 * 24 * 3600
+LINK_USED_OR_EXPIRED = "This link has expired or was already used. Ask for a new one."
 
 _EMAIL_RE = re.compile(r"^[^@\s]{1,64}@[^@\s]{1,190}\.[A-Za-z]{2,63}$")
 _WORKSPACE_ID_RE = re.compile(r"^ws_[0-9a-f]{16}$")
@@ -86,6 +90,31 @@ CREATE TABLE IF NOT EXISTS audit_log (
     action TEXT NOT NULL,
     detail TEXT
 );
+CREATE TABLE IF NOT EXISTS one_time_tokens (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    token_hash TEXT NOT NULL UNIQUE,
+    purpose TEXT NOT NULL CHECK (purpose IN ('verify', 'reset', 'invite')),
+    user_id INTEGER REFERENCES users(id) ON DELETE CASCADE,
+    email TEXT,
+    workspace_id TEXT REFERENCES workspaces(id) ON DELETE CASCADE,
+    role TEXT,
+    created_by INTEGER REFERENCES users(id) ON DELETE SET NULL,
+    created_at REAL NOT NULL,
+    expires_at REAL NOT NULL,
+    used_at REAL
+);
+CREATE TABLE IF NOT EXISTS outbox (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    to_email TEXT NOT NULL,
+    subject TEXT NOT NULL,
+    body TEXT NOT NULL,
+    created_at REAL NOT NULL,
+    attempts INTEGER NOT NULL DEFAULT 0,
+    sent_at REAL,
+    last_error TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_tokens_purpose ON one_time_tokens(purpose, workspace_id);
+CREATE INDEX IF NOT EXISTS idx_outbox_pending ON outbox(sent_at);
 CREATE INDEX IF NOT EXISTS idx_sessions_user ON sessions(user_id);
 CREATE INDEX IF NOT EXISTS idx_memberships_ws ON memberships(workspace_id);
 CREATE INDEX IF NOT EXISTS idx_audit_ws ON audit_log(workspace_id, at);
@@ -106,6 +135,7 @@ class User:
     id: int
     email: str
     is_admin: bool
+    email_verified: bool = False
 
 
 @dataclass(frozen=True)
@@ -223,6 +253,10 @@ class ControlPlane:
         self.throttle = LoginThrottle()
         with self._conn() as conn:
             conn.executescript(SCHEMA)
+            # Added in stage 7; older control.db files get the column on first start.
+            columns = {r["name"] for r in conn.execute("PRAGMA table_info(users)")}
+            if "email_verified" not in columns:
+                conn.execute("ALTER TABLE users ADD COLUMN email_verified INTEGER NOT NULL DEFAULT 0")
 
     @contextmanager
     def _conn(self) -> Iterator[sqlite3.Connection]:
@@ -296,7 +330,7 @@ class ControlPlane:
             raise AccountError("Too many failed sign-ins. Try again in 15 minutes.", 429)
         with self._conn() as conn:
             row = conn.execute(
-                "SELECT id, email, password_hash, is_admin FROM users WHERE email = ?", (email,)
+                "SELECT id, email, password_hash, is_admin, email_verified FROM users WHERE email = ?", (email,)
             ).fetchone()
         if row is None:
             verify_password(password or "", _DUMMY_HASH)
@@ -312,7 +346,9 @@ class ControlPlane:
         if is_admin and not row["is_admin"]:
             with self._conn() as conn:
                 conn.execute("UPDATE users SET is_admin = 1 WHERE id = ?", (row["id"],))
-        return User(id=int(row["id"]), email=row["email"], is_admin=is_admin)
+        return User(
+            id=int(row["id"]), email=row["email"], is_admin=is_admin, email_verified=bool(row["email_verified"])
+        )
 
     def create_session(self, user: User) -> str:
         token = secrets.token_urlsafe(32)
@@ -331,13 +367,18 @@ class ControlPlane:
             return None
         with self._conn() as conn:
             row = conn.execute(
-                "SELECT u.id, u.email, u.is_admin, s.expires_at FROM sessions s "
+                "SELECT u.id, u.email, u.is_admin, u.email_verified, s.expires_at FROM sessions s "
                 "JOIN users u ON u.id = s.user_id WHERE s.token_hash = ?",
                 (_sha256(token),),
             ).fetchone()
         if row is None or row["expires_at"] < time.time():
             return None
-        return User(id=int(row["id"]), email=row["email"], is_admin=bool(row["is_admin"]))
+        return User(
+            id=int(row["id"]),
+            email=row["email"],
+            is_admin=bool(row["is_admin"]),
+            email_verified=bool(row["email_verified"]),
+        )
 
     def revoke_session(self, token: str) -> None:
         with self._conn() as conn:
@@ -444,6 +485,188 @@ class ControlPlane:
         if owners == 0:
             # Raising inside the transaction rolls the change back.
             raise AccountError("A workspace must keep at least one owner.", 409)
+
+    # ---- one-time links: password reset, email check, invitations --------------------------
+    @staticmethod
+    def _issue_token(conn: sqlite3.Connection, purpose: str, ttl: float, **fields: Any) -> str:
+        raw = secrets.token_urlsafe(32)
+        now = time.time()
+        conn.execute(
+            "INSERT INTO one_time_tokens (token_hash, purpose, user_id, email, workspace_id, role, created_by, "
+            "created_at, expires_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                _sha256(raw),
+                purpose,
+                fields.get("user_id"),
+                fields.get("email"),
+                fields.get("workspace_id"),
+                fields.get("role"),
+                fields.get("created_by"),
+                now,
+                now + ttl,
+            ),
+        )
+        return raw
+
+    @staticmethod
+    def _take_token(conn: sqlite3.Connection, raw: str, purpose: str) -> sqlite3.Row:
+        """Use a link once. Expired, used or unknown links all get the same answer."""
+        row = conn.execute(
+            "SELECT * FROM one_time_tokens WHERE token_hash = ? AND purpose = ?",
+            (_sha256(raw or ""), purpose),
+        ).fetchone()
+        if row is None or row["used_at"] is not None or row["expires_at"] < time.time():
+            raise AccountError(LINK_USED_OR_EXPIRED, 400)
+        conn.execute("UPDATE one_time_tokens SET used_at = ? WHERE id = ?", (time.time(), row["id"]))
+        return row
+
+    def request_password_reset(self, email: str) -> Optional[tuple[str, str]]:
+        """Returns (email, token) when an account uses the email, else None.
+
+        The API answers the same either way, so this can't be used to find accounts.
+        """
+        try:
+            email = normalise_email(email)
+        except AccountError:
+            return None
+        with self._conn() as conn:
+            row = self._user_by_email(conn, email)
+            if row is None:
+                return None
+            # Only the newest reset link works.
+            conn.execute(
+                "UPDATE one_time_tokens SET used_at = ? WHERE purpose = 'reset' AND user_id = ? AND used_at IS NULL",
+                (time.time(), row["id"]),
+            )
+            token = self._issue_token(conn, "reset", RESET_TTL_SECONDS, user_id=int(row["id"]))
+            self._audit(conn, "user.reset_requested", actor_user_id=int(row["id"]))
+        return row["email"], token
+
+    def reset_password(self, token: str, new_password: str) -> User:
+        _check_password(new_password)
+        pw_hash = hash_password(new_password)
+        with self._conn() as conn:
+            row = self._take_token(conn, token, "reset")
+            user_id = int(row["user_id"])
+            # Following the link proves they can read that inbox, so the email counts as checked.
+            conn.execute(
+                "UPDATE users SET password_hash = ?, email_verified = 1 WHERE id = ?", (pw_hash, user_id)
+            )
+            conn.execute("DELETE FROM sessions WHERE user_id = ?", (user_id,))
+            self._audit(conn, "user.password_reset", actor_user_id=user_id)
+            user_row = conn.execute("SELECT email, is_admin FROM users WHERE id = ?", (user_id,)).fetchone()
+        self.throttle.reset(user_row["email"])
+        return User(id=user_id, email=user_row["email"], is_admin=bool(user_row["is_admin"]), email_verified=True)
+
+    def change_password(self, user: User, current: str, new_password: str, keep_session: str) -> None:
+        _check_password(new_password)
+        with self._conn() as conn:
+            row = conn.execute("SELECT password_hash FROM users WHERE id = ?", (user.id,)).fetchone()
+        if row is None or not verify_password(current or "", row["password_hash"]):
+            raise AccountError("Your current password is wrong.", 403)
+        pw_hash = hash_password(new_password)
+        with self._conn() as conn:
+            conn.execute("UPDATE users SET password_hash = ? WHERE id = ?", (pw_hash, user.id))
+            # Sign out everywhere else; this browser stays signed in.
+            conn.execute(
+                "DELETE FROM sessions WHERE user_id = ? AND token_hash != ?", (user.id, _sha256(keep_session))
+            )
+            self._audit(conn, "user.password_change", actor_user_id=user.id)
+
+    def request_email_check(self, user: User) -> str:
+        with self._conn() as conn:
+            return self._issue_token(conn, "verify", VERIFY_TTL_SECONDS, user_id=user.id, email=user.email)
+
+    def confirm_email(self, token: str) -> str:
+        with self._conn() as conn:
+            row = self._take_token(conn, token, "verify")
+            # The link only counts for the address it was sent to.
+            cur = conn.execute(
+                "UPDATE users SET email_verified = 1 WHERE id = ? AND email = ?", (row["user_id"], row["email"])
+            )
+            if cur.rowcount == 0:
+                raise AccountError(LINK_USED_OR_EXPIRED, 400)
+            self._audit(conn, "user.email_confirmed", actor_user_id=int(row["user_id"]))
+        return row["email"]
+
+    def invite(self, actor: User, workspace_id: str, email: str, role: str) -> str:
+        if role not in ROLES:
+            raise AccountError(f"Role must be one of: {', '.join(ROLES)}.", 422)
+        email = normalise_email(email)
+        with self._conn() as conn:
+            # A new invitation to the same address replaces the old one.
+            conn.execute(
+                "UPDATE one_time_tokens SET used_at = ? WHERE purpose = 'invite' AND workspace_id = ? "
+                "AND email = ? AND used_at IS NULL",
+                (time.time(), workspace_id, email),
+            )
+            token = self._issue_token(
+                conn,
+                "invite",
+                INVITE_TTL_SECONDS,
+                email=email,
+                workspace_id=workspace_id,
+                role=role,
+                created_by=actor.id,
+            )
+            self._audit(conn, "member.invite", actor.id, workspace_id, f"{email} as {role}")
+        return token
+
+    def pending_invites(self, workspace_id: str) -> List[Dict[str, Any]]:
+        with self._conn() as conn:
+            rows = conn.execute(
+                "SELECT id, email, role, created_at, expires_at FROM one_time_tokens "
+                "WHERE purpose = 'invite' AND workspace_id = ? AND used_at IS NULL AND expires_at > ? "
+                "ORDER BY created_at",
+                (workspace_id, time.time()),
+            ).fetchall()
+        return [dict(r) for r in rows]
+
+    def cancel_invite(self, actor: User, workspace_id: str, invite_id: int) -> None:
+        with self._conn() as conn:
+            cur = conn.execute(
+                "UPDATE one_time_tokens SET used_at = ? WHERE id = ? AND purpose = 'invite' "
+                "AND workspace_id = ? AND used_at IS NULL",
+                (time.time(), int(invite_id), workspace_id),
+            )
+            if cur.rowcount == 0:
+                raise AccountError("No open invitation with that id in this workspace.", 404)
+            self._audit(conn, "member.invite_cancel", actor.id, workspace_id, f"invite {int(invite_id)}")
+
+    def accept_invite(self, token: str, password: Optional[str]) -> tuple[User, str, bool]:
+        """Join the workspace. Returns (user, workspace_id, created_new_account).
+
+        Someone without an account sets a password here; following the link proves the email is
+        theirs. Someone who already has an account is added and signs in as usual.
+        """
+        if password is not None:
+            _check_password(password)
+        pw_hash = hash_password(password) if password else None
+        with self._conn() as conn:
+            row = self._take_token(conn, token, "invite")
+            email, workspace_id, role = row["email"], row["workspace_id"], row["role"]
+            existing = self._user_by_email(conn, email)
+            created = False
+            if existing is None:
+                if pw_hash is None:
+                    raise AccountError("Choose a password to create your account.", 422)
+                cur = conn.execute(
+                    "INSERT INTO users (email, password_hash, is_admin, email_verified, created_at) "
+                    "VALUES (?, ?, ?, 1, ?)",
+                    (email, pw_hash, 1 if email in _admin_emails() else 0, time.time()),
+                )
+                user_id, is_admin, created = int(cur.lastrowid), email in _admin_emails(), True
+                self._audit(conn, "user.signup", actor_user_id=user_id, detail="from invitation")
+            else:
+                user_id, is_admin = int(existing["id"]), bool(existing["is_admin"])
+                conn.execute("UPDATE users SET email_verified = 1 WHERE id = ?", (user_id,))
+            conn.execute(
+                "INSERT INTO memberships (user_id, workspace_id, role, created_at) VALUES (?, ?, ?, ?) "
+                "ON CONFLICT(user_id, workspace_id) DO NOTHING",
+                (user_id, workspace_id, role, time.time()),
+            )
+            self._audit(conn, "member.join", user_id, workspace_id, f"as {role}")
+        return User(id=user_id, email=email, is_admin=is_admin, email_verified=True), workspace_id, created
 
     # ---- API keys ------------------------------------------------------------------------
     def create_api_key(self, actor: User, workspace_id: str, name: str) -> Dict[str, Any]:

@@ -23,7 +23,7 @@ from src.bi_agent.accounts import (
     AccountError,
     User,
 )
-from src.bi_agent import datasets, ratelimit, sheets
+from src.bi_agent import datasets, mail, ratelimit, sheets
 from src.bi_agent.bodylimit import BodySizeLimit
 from src.bi_agent.datasets import DatasetError
 from src.bi_agent.engine import BIOperationsEngine
@@ -313,7 +313,7 @@ class SuspendRequest(BaseModel):
 
 
 def _user_out(user: User) -> Dict[str, Any]:
-    return {"id": user.id, "email": user.email, "is_admin": user.is_admin}
+    return {"id": user.id, "email": user.email, "is_admin": user.is_admin, "email_verified": user.email_verified}
 
 
 def _signup_open() -> bool:
@@ -327,6 +327,7 @@ def signup(payload: SignupRequest, request: Request) -> Dict[str, Any]:
         raise HTTPException(status_code=403, detail="Sign-up is closed on this server")
     control = get_control_plane()
     user, workspace = control.signup(payload.email, payload.password, payload.workspace_name)
+    mail.send_email_check(control, user.email, control.request_email_check(user))
     token = control.create_session(user)
     return {
         "token": token,
@@ -348,6 +349,101 @@ def login(payload: LoginRequest, request: Request) -> Dict[str, Any]:
 def logout(creds: Optional[HTTPAuthorizationCredentials] = Depends(_bearer)) -> None:
     require_user(creds)
     get_control_plane().revoke_session(creds.credentials)  # type: ignore[union-attr]
+
+
+class ResetRequest(BaseModel):
+    email: str = Field(..., max_length=254)
+
+
+class TokenOnly(BaseModel):
+    token: str = Field(..., max_length=200)
+
+
+class ResetConfirm(BaseModel):
+    token: str = Field(..., max_length=200)
+    password: str = Field(..., max_length=MAX_PASSWORD_LEN)
+
+
+class PasswordChange(BaseModel):
+    current_password: str = Field(..., max_length=MAX_PASSWORD_LEN)
+    new_password: str = Field(..., max_length=MAX_PASSWORD_LEN)
+
+
+class InviteAccept(BaseModel):
+    token: str = Field(..., max_length=200)
+    password: Optional[str] = Field(default=None, max_length=MAX_PASSWORD_LEN)
+
+
+RESET_SENT = "If an account uses that email, a link to reset the password is on its way."
+
+
+@app.post("/v1/auth/password-reset", status_code=202)
+def password_reset_request(payload: ResetRequest, request: Request) -> Dict[str, Any]:
+    ratelimit.enforce(ratelimit.AUTH_LIMIT, ratelimit.client_ip(request))
+    control = get_control_plane()
+    found = control.request_password_reset(payload.email)
+    if found:
+        mail.send_password_reset(control, *found)
+    # Same answer whether or not the account exists.
+    return {"detail": RESET_SENT}
+
+
+@app.post("/v1/auth/password-reset/confirm")
+def password_reset_confirm(payload: ResetConfirm, request: Request) -> Dict[str, Any]:
+    ratelimit.enforce(ratelimit.AUTH_LIMIT, ratelimit.client_ip(request))
+    control = get_control_plane()
+    user = control.reset_password(payload.token, payload.password)
+    mail.send_password_changed(control, user.email)
+    return {"detail": "Your password is changed. Sign in with the new one."}
+
+
+@app.post("/v1/auth/verify-email", status_code=202)
+def verify_email_request(request: Request, user: User = Depends(require_user)) -> Dict[str, Any]:
+    ratelimit.enforce(ratelimit.AUTH_LIMIT, ratelimit.client_ip(request))
+    if user.email_verified:
+        return {"detail": "Your email is already confirmed."}
+    control = get_control_plane()
+    mail.send_email_check(control, user.email, control.request_email_check(user))
+    return {"detail": f"A confirmation link is on its way to {user.email}."}
+
+
+@app.post("/v1/auth/verify-email/confirm")
+def verify_email_confirm(payload: TokenOnly, request: Request) -> Dict[str, Any]:
+    ratelimit.enforce(ratelimit.AUTH_LIMIT, ratelimit.client_ip(request))
+    email = get_control_plane().confirm_email(payload.token)
+    return {"detail": f"Thanks, {email} is confirmed."}
+
+
+@app.post("/v1/me/password")
+def change_password(
+    payload: PasswordChange,
+    request: Request,
+    creds: Optional[HTTPAuthorizationCredentials] = Depends(_bearer),
+) -> Dict[str, Any]:
+    ratelimit.enforce(ratelimit.AUTH_LIMIT, ratelimit.client_ip(request))
+    user = require_user(creds)
+    control = get_control_plane()
+    control.change_password(user, payload.current_password, payload.new_password, creds.credentials)  # type: ignore[union-attr]
+    mail.send_password_changed(control, user.email)
+    return {"detail": "Your password is changed. You were signed out on other devices."}
+
+
+@app.post("/v1/invites/accept")
+def accept_invite(payload: InviteAccept, request: Request) -> Dict[str, Any]:
+    ratelimit.enforce(ratelimit.AUTH_LIMIT, ratelimit.client_ip(request))
+    control = get_control_plane()
+    user, workspace_id, created = control.accept_invite(payload.token, payload.password)
+    workspace = control.get_workspace(workspace_id)
+    out: Dict[str, Any] = {
+        "user": _user_out(user),
+        "workspace": {"id": workspace_id, "name": workspace.name if workspace else ""},
+        "new_account": created,
+    }
+    if created:
+        out["token"] = control.create_session(user)
+    else:
+        out["detail"] = "You've joined. Sign in to see the workspace."
+    return out
 
 
 @app.get("/v1/me")
@@ -372,7 +468,31 @@ def add_member(workspace_id: str, payload: MemberAdd, user: User = Depends(requi
     require_owner(workspace_id, user)
     if payload.role not in ROLES:
         raise HTTPException(status_code=422, detail=f"Role must be one of: {', '.join(ROLES)}")
-    return get_control_plane().add_member(user, workspace_id, payload.email, payload.role)
+    control = get_control_plane()
+    try:
+        added = control.add_member(user, workspace_id, payload.email, payload.role)
+        return {"status": "added", **added}
+    except AccountError as exc:
+        if exc.status != 404:
+            raise
+    # No account yet: send an invitation instead.
+    token = control.invite(user, workspace_id, payload.email, payload.role)
+    workspace = control.get_workspace(workspace_id)
+    email = payload.email.strip().lower()
+    mail.send_invite(control, email, token, workspace.name if workspace else "a workspace", user.email, payload.role)
+    return {"status": "invited", "email": email, "role": payload.role}
+
+
+@app.get("/v1/workspaces/{workspace_id}/invites")
+def list_invites(workspace_id: str, user: User = Depends(require_user)) -> Dict[str, Any]:
+    require_owner(workspace_id, user)
+    return {"invites": get_control_plane().pending_invites(workspace_id)}
+
+
+@app.delete("/v1/workspaces/{workspace_id}/invites/{invite_id}", status_code=204)
+def cancel_invite(workspace_id: str, invite_id: int, user: User = Depends(require_user)) -> None:
+    require_owner(workspace_id, user)
+    get_control_plane().cancel_invite(user, workspace_id, invite_id)
 
 
 @app.delete("/v1/workspaces/{workspace_id}/members/{member_id}", status_code=204)
@@ -428,6 +548,12 @@ def admin_users(_: User = Depends(require_admin)) -> Dict[str, Any]:
 def admin_suspend(workspace_id: str, payload: SuspendRequest, admin: User = Depends(require_admin)) -> Dict[str, Any]:
     get_control_plane().set_suspended(admin, workspace_id, payload.suspended)
     return {"id": workspace_id, "suspended": payload.suspended}
+
+
+@app.get("/v1/admin/outbox")
+def admin_outbox(_: User = Depends(require_admin)) -> Dict[str, Any]:
+    """Who was emailed and whether it went out. Bodies are never shown: they hold one-time links."""
+    return {"smtp_configured": mail.smtp_configured(), "emails": mail.outbox_status(get_control_plane())}
 
 
 @app.get("/v1/admin/audit")
