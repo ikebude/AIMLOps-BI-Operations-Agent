@@ -113,6 +113,12 @@ Latency is machine-dependent; the figures above were measured on the run that pr
 
 ---
 
+## Accounts and workspaces
+
+The API now has sign-up, sign-in, workspaces with their own database, owner and analyst roles, workspace API keys and a platform admin console. See [`docs/ACCOUNTS.md`](docs/ACCOUNTS.md).
+
+---
+
 ## How to Run
 
 ```bash
@@ -124,7 +130,7 @@ pip install -r requirements.txt -c constraints.txt   # or: make install
 # 2. Run the 50-question benchmark and safety evaluation
 python -m src.bi_agent.evaluate
 
-# 3. Run the unit & integration test suite (91 tests)
+# 3. Run the unit & integration test suite (116 tests)
 pytest -v
 
 # 4. Launch the FastAPI service (the API fails closed without a key)

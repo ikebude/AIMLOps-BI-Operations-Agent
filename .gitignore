@@ -9,3 +9,4 @@ data/*.db
 data/*.duckdb
 data/*.csv
 !data/README.md
+data/workspaces/
