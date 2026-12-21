@@ -118,6 +118,25 @@ def test_runaway_recursive_query_times_out() -> None:
     assert time.monotonic() - t0 < 3
     assert out["safe"] is False
     assert "interrupted" in out["guard_reason"]
+    # The guard accepted this SQL; the timeout stopped it, so it is reported as an error, not a block.
+    assert out["status"] == "error"
+    assert out["summary_text"].startswith("The SQL passed the read-only guard but could not run")
+    assert "Blocked by SQLGuard" not in out["summary_text"]
+
+
+def test_guard_refusal_is_reported_as_blocked(db: RetailDatabase) -> None:
+    engine = BIOperationsEngine(db=db)
+    out = engine.ask("DROP TABLE stores")
+    assert out["safe"] is False
+    assert out["status"] == "blocked"
+    assert out["summary_text"].startswith("Blocked by SQLGuard")
+
+
+def test_successful_query_reports_ok_status(db: RetailDatabase) -> None:
+    engine = BIOperationsEngine(db=db)
+    out = engine.ask("SELECT store_id FROM stores LIMIT 3")
+    assert out["safe"] is True
+    assert out["status"] == "ok"
 
 
 def test_cte_name_does_not_shadow_tables_outside_its_scope() -> None:

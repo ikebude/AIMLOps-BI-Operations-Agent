@@ -119,12 +119,12 @@ Latency is machine-dependent; the figures above were measured on the run that pr
 # 1. Clone & install dependencies
 git clone https://github.com/ikebude/AIMLOps-BI-Operations-Agent.git
 cd AIMLOps-BI-Operations-Agent
-pip install -r requirements.txt
+pip install -r requirements.txt -c constraints.txt   # or: make install
 
 # 2. Run the 50-question benchmark and safety evaluation
 python -m src.bi_agent.evaluate
 
-# 3. Run the unit & integration test suite (89 tests)
+# 3. Run the unit & integration test suite (91 tests)
 pytest -v
 
 # 4. Launch the FastAPI service (the API fails closed without a key)
@@ -162,5 +162,5 @@ streamlit run app.py --server.address 127.0.0.1
 
 ## Post Kit
 
-- [`POST_LINKEDIN.md`](POST_LINKEDIN.md) — Architectural breakdown of why semantic layers and AST guardrails are necessary for enterprise NL-to-SQL.
-- [`POST_X.md`](POST_X.md) — 6-tweet technical thread covering benchmark accuracy, safety evaluation, and MAD anomaly detection.
+- [`docs/marketing/POST_LINKEDIN.md`](docs/marketing/POST_LINKEDIN.md) — Architectural breakdown of why semantic layers and AST guardrails are necessary for enterprise NL-to-SQL.
+- [`docs/marketing/POST_X.md`](docs/marketing/POST_X.md) — 6-tweet technical thread covering benchmark accuracy, safety evaluation, and MAD anomaly detection.

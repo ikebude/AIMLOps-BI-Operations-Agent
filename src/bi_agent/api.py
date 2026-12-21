@@ -63,6 +63,9 @@ class AskResponse(BaseModel):
     chart_spec: Dict[str, Any]
     latency_ms: float
     safe: bool
+    # "ok", "blocked" (SQL guard refused), "error" (guard accepted, database or a
+    # resource limit stopped it) or "not_understood".
+    status: str = "ok"
     understood: bool = True
     guard_reason: Optional[str] = None
     provider: str

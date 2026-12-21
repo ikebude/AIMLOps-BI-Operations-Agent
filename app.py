@@ -103,6 +103,10 @@ with tab_chat:
         resp = engine.ask(user_q)
         if not resp.get("understood", True):
             st.info(resp["summary_text"])
+        elif resp.get("status") == "error":
+            st.warning(f"**The query passed the read-only guard but could not run:** {resp['guard_reason']}")
+            if show_sql:
+                st.code(resp["sql"], language="sql")
         elif not resp["safe"]:
             st.error(f"🛡️ **Blocked by Read-Only SQL Guard:** {resp['guard_reason']}")
             if show_sql:
