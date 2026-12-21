@@ -84,11 +84,17 @@ workspace's own tables.
 ## How well it understands
 
 `python -m src.bi_agent.own_data_eval` runs a shop file through this exact path (automatic
-draft, no manual edits) and scores two frozen question sets: 30 questions used while improving
-the compiler, and 20 newer questions in different wording that were not used to change it. At
-stage 4: 30/30 and **17/20 (85%)** on the unseen set; before stage 4 the first set scored 3/30.
-CI prints both every run. Both sets were written by the compiler's author, so a set written by
-someone else is the next honest test.
+draft, no manual edits) and scores three frozen question sets. CI prints all three every run.
+
+| Set | Written | Score |
+|---|---|---|
+| 30 questions | before stage 4, then used while improving | 3/30 before stage 4, 30/30 now |
+| 20 questions | after stage 4, unseen then; used to find round 2's fixes | 17/20 at stage 4, 20/20 now |
+| 20 questions (round 3) | after round 2's changes, not used to change anything | **19/20 (95%)** |
+
+The honest number is always the newest set, because the older ones were used to find fixes. The
+one round 3 miss, "What did Drinks bring in during May 2025?", stays in the set as written. All
+sets were written by the compiler's author, so questions from real users are the next honest test.
 
 With an AI provider configured (`BI_AGENT_PROVIDER=anthropic`, `openai` or `ollama`), questions
 the built-in compiler doesn't understand go to the model with this workspace's columns, words and
