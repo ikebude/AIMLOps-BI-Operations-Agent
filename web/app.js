@@ -1,4 +1,4 @@
-// BI Operations Agent web app: sign-in, ask, data, meanings, team, API keys, activity, admin.
+// BI Operations Agent web app: sign-in, ask, data, meanings, team, API keys, activity, account, admin.
 import { h, clear, toast, notice, fmt, when, logo } from "./dom.js";
 import { api, session, ApiError } from "./api.js";
 import { chartFor } from "./chart.js";
@@ -27,6 +27,11 @@ function action(label, fn, cls = "") {
 const routes = {
   "/signin": signInPage,
   "/signup": signUpPage,
+  "/forgot": forgotPage,
+  "/reset": resetPage,
+  "/verify": verifyPage,
+  "/invite": invitePage,
+  "/account": accountPage,
   "/ask": askPage,
   "/data": dataPage,
   "/definitions": definitionsPage,
@@ -45,10 +50,33 @@ async function loadMe() {
   }
 }
 
+// Links in emails look like /app/#reset=TOKEN. The token is moved out of the address bar
+// (and browser history) into this tab's storage before the page is drawn.
+const LINK_KEY = "bia.link";
+const PUBLIC_PAGES = new Set([signInPage, signUpPage, forgotPage, resetPage, verifyPage, invitePage]);
+
+function takeEmailLink() {
+  const m = (window.location.hash || "").match(/^#(reset|verify|invite)=([A-Za-z0-9_-]{10,200})$/);
+  if (!m) return false;
+  sessionStorage.setItem(LINK_KEY, JSON.stringify({ kind: m[1], token: m[2] }));
+  history.replaceState(null, "", `${window.location.pathname}#/${m[1]}`);
+  return true;
+}
+
+function linkToken(kind) {
+  try {
+    const link = JSON.parse(sessionStorage.getItem(LINK_KEY) || "null");
+    return link && link.kind === kind ? link.token : null;
+  } catch { return null; }
+}
+
+const forgetLink = () => sessionStorage.removeItem(LINK_KEY);
+
 async function render() {
+  takeEmailLink();
   const path = (window.location.hash || "#/ask").slice(1) || "/ask";
   const page = routes[path] || askPage;
-  const publicPage = page === signInPage || page === signUpPage;
+  const publicPage = PUBLIC_PAGES.has(page);
   if (!session.token && !publicPage) {
     window.location.hash = "#/signin";
     return;
@@ -87,10 +115,12 @@ function shell(path, page) {
         isOwner() ? link("/keys", "API keys") : null,
         isOwner() ? link("/activity", "Activity") : null,
         state.user?.is_admin ? link("/admin", "Admin") : null,
+        link("/account", "Your account"),
       ),
       h("div", {}, action("New workspace", newWorkspace)),
       h("div", { class: "foot" },
         h("div", {}, state.user?.email),
+        state.user && !state.user.email_verified ? h("a", { href: "#/account", class: "small" }, "Confirm your email") : null,
         h("button", { class: "link", type: "button", onclick: signOut }, "Sign out")),
     ),
     main);
@@ -153,7 +183,8 @@ function signInPage() {
     },
   }, msg, h("label", { for: "email" }, "Email"), email, h("label", { for: "password" }, "Password"), password,
     h("div", { class: "row mt-16" }, submit));
-  return authCard("Sign in", form, h("p", { class: "muted small mt-12" }, "New here? ", h("a", { href: "#/signup" }, "Create an account")));
+  return authCard("Sign in", form, h("p", { class: "muted small mt-12" },
+    h("a", { href: "#/forgot" }, "Forgot your password?"), " · New here? ", h("a", { href: "#/signup" }, "Create an account")));
 }
 
 function signUpPage() {
@@ -188,6 +219,97 @@ function signUpPage() {
     h("label", { for: "password" }, "Password (10 characters or more)"), password,
     h("div", { class: "row mt-16" }, submit));
   return authCard("Create your account", form, h("p", { class: "muted small mt-12" }, "Already have one? ", h("a", { href: "#/signin" }, "Sign in")));
+}
+
+// ---- password reset, email confirmation, invitations ----------------------------------
+function busyForm(fields, label, run) {
+  const msg = h("div");
+  const submit = h("button", { class: "primary", type: "submit" }, label);
+  const form = h("form", {
+    onsubmit: async (e) => {
+      e.preventDefault();
+      submit.disabled = true;
+      clear(msg);
+      try { await run(msg); } catch (err) { msg.appendChild(notice("bad", errorText(err))); } finally { submit.disabled = false; }
+    },
+  }, msg, ...fields, h("div", { class: "row mt-16" }, submit));
+  return form;
+}
+
+const backToSignIn = () => h("p", { class: "muted small mt-12" }, h("a", { href: "#/signin" }, "Back to sign in"));
+
+function forgotPage() {
+  const email = h("input", { type: "email", id: "email", autocomplete: "email", required: true });
+  const form = busyForm([h("label", { for: "email" }, "Email"), email], "Send reset link", async (msg) => {
+    const res = await api("POST", "/v1/auth/password-reset", { json: { email: email.value } });
+    msg.appendChild(notice("ok", res.detail));
+  });
+  return authCard("Reset your password", form, backToSignIn());
+}
+
+function resetPage() {
+  const token = linkToken("reset");
+  if (!token) return authCard("Reset your password", notice("warn", "Open the link from your email to choose a new password."), backToSignIn());
+  const password = h("input", { type: "password", id: "password", autocomplete: "new-password", minlength: 10, required: true });
+  const form = busyForm([h("label", { for: "password" }, "New password (10 characters or more)"), password], "Save new password", async (msg) => {
+    const res = await api("POST", "/v1/auth/password-reset/confirm", { json: { token, password: password.value } });
+    forgetLink();
+    clear(msg).appendChild(notice("ok", res.detail));
+  });
+  return authCard("Choose a new password", form, backToSignIn());
+}
+
+function verifyPage() {
+  const token = linkToken("verify");
+  const out = h("div", {}, token ? h("p", { class: "muted" }, "Confirming…") : notice("warn", "Open the link from your email to confirm it."));
+  if (token) {
+    api("POST", "/v1/auth/verify-email/confirm", { json: { token } })
+      .then((res) => { forgetLink(); if (state.user) state.user.email_verified = true; clear(out).appendChild(notice("ok", res.detail)); })
+      .catch((err) => clear(out).appendChild(notice("bad", errorText(err))));
+  }
+  return authCard("Confirm your email", out, h("p", { class: "muted small mt-12" }, h("a", { href: "#/ask" }, "Go to the app")));
+}
+
+function invitePage() {
+  const token = linkToken("invite");
+  if (!token) return authCard("Join a workspace", notice("warn", "Open the invitation link from your email."), backToSignIn());
+  const password = h("input", { type: "password", id: "password", autocomplete: "new-password", minlength: 10 });
+  const form = busyForm([
+    h("p", { class: "muted small" }, "New here? Choose a password to create your account. Already have an account? Leave it blank."),
+    h("label", { for: "password" }, "Password (10 characters or more)"), password,
+  ], "Join workspace", async (msg) => {
+    const res = await api("POST", "/v1/invites/accept", { json: { token, password: password.value || null } });
+    forgetLink();
+    if (res.token) {
+      session.token = res.token;
+      session.workspace = res.workspace.id;
+      state.user = null;
+      window.location.hash = "#/ask";
+      return;
+    }
+    clear(msg).appendChild(notice("ok", `${res.detail}`));
+  });
+  return authCard("Join a workspace", form, backToSignIn());
+}
+
+// ---- your account ----------------------------------------------------------------------
+async function accountPage(main) {
+  const current = h("input", { type: "password", id: "cur", autocomplete: "current-password", required: true });
+  const next = h("input", { type: "password", id: "new", autocomplete: "new-password", minlength: 10, required: true });
+  const pwForm = busyForm([
+    h("label", { for: "cur" }, "Current password"), current,
+    h("label", { for: "new" }, "New password (10 characters or more)"), next,
+  ], "Change password", async (msg) => {
+    const res = await api("POST", "/v1/me/password", { json: { current_password: current.value, new_password: next.value } });
+    current.value = ""; next.value = "";
+    msg.appendChild(notice("ok", res.detail));
+  });
+  const emailCard = h("div", { class: "card" }, h("h2", {}, "Email"), h("p", {}, state.user.email),
+    state.user.email_verified
+      ? h("span", { class: "badge ok" }, "Confirmed")
+      : h("div", {}, h("p", { class: "muted small" }, "Not confirmed yet. Confirming lets you get password reset links you can trust."),
+        action("Send confirmation link", async () => { const res = await api("POST", "/v1/auth/verify-email"); toast(res.detail); })));
+  main.append(pageHead("Your account"), emailCard, h("div", { class: "card" }, h("h2", {}, "Password"), pwForm));
 }
 
 // ---- ask -------------------------------------------------------------------------------
@@ -428,9 +550,21 @@ async function teamPage(main, ws) {
     const email = h("input", { type: "email", id: "memail", placeholder: "colleague@business.com" });
     const role = h("select", { id: "mrole", "aria-label": "Role" }, h("option", { value: "analyst" }, "Analyst"), h("option", { value: "owner" }, "Owner"));
     main.append(h("div", { class: "card" }, h("h2", {}, "Add someone"),
-      h("p", { class: "muted small" }, "They need an account first. Email invitations come in a later update."),
+      h("p", { class: "muted small" }, "People who already have an account are added straight away. Anyone else gets an email invitation that works for seven days."),
       h("div", { class: "row" }, h("div", { class: "grow" }, email), role,
-        action("Add", async () => { await api("POST", `/v1/workspaces/${ws.id}/members`, { json: { email: email.value, role: role.value } }); toast("Added."); render(); }, "primary"))));
+        action("Add", async () => {
+          const res = await api("POST", `/v1/workspaces/${ws.id}/members`, { json: { email: email.value, role: role.value } });
+          toast(res.status === "invited" ? `Invitation sent to ${res.email}.` : "Added.");
+          render();
+        }, "primary"))));
+    const { invites } = await api("GET", `/v1/workspaces/${ws.id}/invites`);
+    if (invites.length) {
+      main.append(h("div", { class: "card" }, h("h2", {}, "Waiting to join"), h("div", { class: "table-wrap" }, h("table", {},
+        h("thead", {}, h("tr", {}, h("th", {}, "Email"), h("th", {}, "Role"), h("th", {}, "Link works until"), h("th", {}, ""))),
+        h("tbody", {}, invites.map((i) => h("tr", {},
+          h("td", {}, i.email), h("td", {}, h("span", { class: "badge" }, i.role)), h("td", { class: "small muted" }, when(i.expires_at)),
+          h("td", {}, action("Cancel", async () => { await api("DELETE", `/v1/workspaces/${ws.id}/invites/${i.id}`); render(); }, "danger")))))))));
+    }
   }
   main.append(h("div", { class: "card" }, h("div", { class: "table-wrap" }, h("table", {},
     h("thead", {}, h("tr", {}, h("th", {}, "Email"), h("th", {}, "Role"), h("th", {}, "Since"), h("th", {}, ""))),
@@ -484,8 +618,8 @@ async function activityPage(main, ws) {
 
 async function adminPage(main) {
   if (!state.user?.is_admin) { main.append(notice("warn", "Platform admins only.")); return; }
-  const [{ workspaces }, { users }, { entries }] = await Promise.all([
-    api("GET", "/v1/admin/workspaces"), api("GET", "/v1/admin/users"), api("GET", "/v1/admin/audit"),
+  const [{ workspaces }, { users }, { entries }, outbox] = await Promise.all([
+    api("GET", "/v1/admin/workspaces"), api("GET", "/v1/admin/users"), api("GET", "/v1/admin/audit"), api("GET", "/v1/admin/outbox"),
   ]);
   main.append(pageHead("Admin", `${workspaces.length} workspaces · ${users.length} people`),
     h("div", { class: "card" }, h("h2", {}, "Workspaces"), h("div", { class: "table-wrap" }, h("table", {},
@@ -502,6 +636,13 @@ async function adminPage(main) {
       h("thead", {}, h("tr", {}, h("th", {}, "Email"), h("th", { class: "num" }, "Workspaces"), h("th", {}, "Joined"), h("th", {}, ""))),
       h("tbody", {}, users.map((u) => h("tr", {}, h("td", {}, u.email), h("td", { class: "num" }, u.workspaces), h("td", { class: "small muted" }, when(u.created_at)),
         h("td", {}, u.is_admin ? h("span", { class: "badge" }, "Admin") : null))))))),
+    h("div", { class: "card" }, h("h2", {}, "Emails"),
+      outbox.smtp_configured ? null : notice("warn", "No mail server is set, so emails wait here. Set the BI_AGENT_SMTP_ settings to send them."),
+      outbox.emails.length ? h("div", { class: "table-wrap" }, h("table", {},
+        h("thead", {}, h("tr", {}, h("th", {}, "To"), h("th", {}, "Subject"), h("th", {}, "Queued"), h("th", {}, "Status"))),
+        h("tbody", {}, outbox.emails.map((e) => h("tr", {},
+          h("td", {}, e.to_email), h("td", {}, e.subject), h("td", { class: "small muted" }, when(e.created_at)),
+          h("td", {}, e.sent_at ? h("span", { class: "badge ok" }, "Sent") : h("span", { class: e.last_error ? "badge bad" : "badge" }, e.last_error ? `Failed ${e.attempts}×` : "Waiting"))))))) : h("div", { class: "empty" }, "No emails yet.")),
     h("div", { class: "card" }, h("h2", {}, "Recent activity"), auditTable(entries.slice(0, 100))));
 }
 

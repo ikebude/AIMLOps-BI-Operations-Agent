@@ -107,3 +107,54 @@ def test_sign_up_upload_confirm_ask(server) -> None:
         page.get_by_text("Workspaces").first.wait_for()
         browser.close()
     assert errors == []
+
+
+def test_forgot_password_link_from_email(server) -> None:
+    import json
+    import re
+    import sqlite3
+
+    base, tmp = server
+    req = urllib.request.Request(
+        base + "/v1/auth/signup",
+        data=json.dumps({"email": "bola@example.com", "password": "correct horse battery", "workspace_name": "Bola"}).encode(),
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    urllib.request.urlopen(req, timeout=10)
+    errors: list[str] = []
+    with playwright.sync_playwright() as p:
+        browser = p.chromium.launch()
+        page = browser.new_page()
+        page.on("pageerror", lambda e: errors.append(str(e)))
+        page.on("console", lambda m: errors.append(m.text) if m.type == "error" else None)
+
+        page.goto(base + "/app/#/signin")
+        page.get_by_role("link", name="Forgot your password?").click()
+        page.fill("#email", "bola@example.com")
+        page.get_by_role("button", name="Send reset link").click()
+        page.get_by_text("a link to reset the password is on its way").wait_for()
+
+        with sqlite3.connect(tmp / "control.db") as conn:
+            body = conn.execute(
+                "SELECT body FROM outbox WHERE to_email = ? AND subject LIKE 'Reset%' ORDER BY id DESC",
+                ("bola@example.com",),
+            ).fetchone()[0]
+        token = re.search(r"#reset=([A-Za-z0-9_\-]+)", body).group(1)
+
+        page.goto(base + f"/app/#reset={token}")
+        page.wait_for_url("**#/reset")
+        assert token not in page.url  # the token leaves the address bar straight away
+        page.fill("#password", "a brand new passphrase")
+        page.get_by_role("button", name="Save new password").click()
+        page.get_by_text("Your password is changed").wait_for()
+
+        page.goto(base + "/app/#/signin")
+        page.fill("#email", "bola@example.com")
+        page.fill("#password", "a brand new passphrase")
+        page.click("button[type=submit]")
+        page.wait_for_url("**#/ask")
+        page.get_by_role("link", name="Your account").click()
+        page.get_by_text("Confirmed").wait_for()  # following the reset link proved the inbox is theirs
+        browser.close()
+    assert errors == []
