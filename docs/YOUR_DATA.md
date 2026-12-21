@@ -97,8 +97,24 @@ values; its SQL goes through the same read-only guard.
 ## Demo data
 
 New workspaces start with the synthetic retail data. `DELETE /v1/workspaces/{id}/demo-data`
-removes it. KPI alerts and the weekly digest still run on the demo data only, and answer 409
-once it is removed; they come to uploaded data in a later stage.
+removes it.
+
+## Alerts and the weekly summary
+
+Once column meanings are confirmed, `GET /v1/kpis/anomalies` and `GET /v1/digest/weekly` run on
+the workspace's own data (`"source": "your_data"`), and the "This week" page shows them.
+
+- **Unusual days:** for each amount, the daily total for the whole business and for each value of
+  its small categories (up to 12, such as branches). A day in the last 7 trading days is flagged
+  when it is far from the usual level (robust z-score of 3 or more against the median and spread
+  of the days before it) and at least 30% away from usual. It needs 21 trading days of history.
+- **Weekly summary:** the last 7 days against the 7 before for each amount, the biggest movers in
+  each category, and the week's unusual days, as plain sentences.
+- **Email:** `python -m src.bi_agent.own_monitor send-digests` emails the summary to each
+  workspace's owners; anyone can turn it off on "Your account". See `docs/GOING_LIVE.md`.
+
+Without confirmed meanings and without demo data, both answer 409 with a pointer to the Column
+meanings page.
 
 ## Not in this stage
 

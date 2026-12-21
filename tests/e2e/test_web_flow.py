@@ -103,6 +103,9 @@ def test_sign_up_upload_confirm_ask(server) -> None:
         page.locator("svg.chart").wait_for()
         assert page.locator("table td", has_text="Lekki").count() == 1
 
+        page.goto(base + "/app/#/week")
+        page.get_by_role("heading", name="Unusual days").wait_for()
+
         page.goto(base + "/app/#/billing")
         page.get_by_role("heading", name="Plan and billing").wait_for()
         page.get_by_role("progressbar", name="Questions asked").wait_for()

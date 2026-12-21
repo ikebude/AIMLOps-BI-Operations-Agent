@@ -33,6 +33,7 @@ const routes = {
   "/invite": invitePage,
   "/account": accountPage,
   "/billing": billingPage,
+  "/week": weekPage,
   "/ask": askPage,
   "/data": dataPage,
   "/definitions": definitionsPage,
@@ -111,6 +112,7 @@ function shell(path, page) {
       h("div", {}, h("label", { for: "ws" }, "Workspace"), switcher),
       h("nav", { "aria-label": "Main" },
         link("/ask", "Ask"),
+        link("/week", "This week"),
         link("/data", "Data"),
         link("/definitions", "Column meanings"),
         link("/team", "Team"),
@@ -312,7 +314,49 @@ async function accountPage(main) {
       ? h("span", { class: "badge ok" }, "Confirmed")
       : h("div", {}, h("p", { class: "muted small" }, "Not confirmed yet. Confirming lets you get password reset links you can trust."),
         action("Send confirmation link", async () => { const res = await api("POST", "/v1/auth/verify-email"); toast(res.detail); })));
-  main.append(pageHead("Your account"), emailCard, h("div", { class: "card" }, h("h2", {}, "Password"), pwForm));
+  const digestBox = h("input", { type: "checkbox", id: "digest", checked: state.user.weekly_digest !== false });
+  digestBox.addEventListener("change", async () => {
+    try {
+      await api("PUT", "/v1/me/preferences", { json: { weekly_digest: digestBox.checked } });
+      state.user.weekly_digest = digestBox.checked;
+      toast(digestBox.checked ? "You'll get the weekly summary." : "Weekly summary emails are off.");
+    } catch (err) { digestBox.checked = !digestBox.checked; toast(errorText(err)); }
+  });
+  const digestCard = h("div", { class: "card" }, h("h2", {}, "Emails"),
+    h("div", { class: "row" }, digestBox, h("label", { for: "digest" }, "Send me the weekly summary for workspaces I own")));
+  main.append(pageHead("Your account"), emailCard, digestCard, h("div", { class: "card" }, h("h2", {}, "Password"), pwForm));
+}
+
+// ---- this week: summary and unusual days ------------------------------------------------
+async function weekPage(main, ws) {
+  main.append(pageHead("This week", "How the last 7 days compare with the 7 before, and any unusual days."));
+  let digest;
+  try {
+    digest = await api("GET", "/v1/digest/weekly", { workspace: ws.id });
+  } catch (err) {
+    if (err instanceof ApiError && err.status === 409) {
+      main.append(notice("warn", err.message), h("p", {}, h("a", { href: "#/definitions" }, "Go to column meanings")));
+      return;
+    }
+    throw err;
+  }
+  if (digest.source !== "your_data") {
+    main.append(notice("warn", "This summary uses the demo data. Upload your own data and confirm its meanings to see yours."));
+    return;
+  }
+  for (const t of digest.tables || []) {
+    main.append(h("p", { class: "muted small" }, `${t.table}: ${t.period.from} to ${t.period.to}`));
+    main.append(h("div", { class: "grid-3" }, ...t.measures.map((m) => h("div", { class: "card" },
+      h("h2", {}, m.measure),
+      h("div", { class: "price" }, fmt(m.this_week)),
+      h("p", { class: "small muted" }, m.change_pct === null ? "No data the week before" : `${m.change_pct >= 0 ? "Up" : "Down"} ${Math.abs(m.change_pct)}% from ${fmt(m.last_week)}`),
+      m.top_movers.length ? h("ul", {}, m.top_movers.slice(0, 3).map((mv) =>
+        h("li", { class: "small" }, `${mv.value} (${mv.split}): ${mv.change >= 0 ? "+" : "−"}${fmt(Math.abs(mv.change))}`))) : null))));
+  }
+  main.append(h("div", { class: "card" }, h("h2", {}, "Unusual days"),
+    digest.alerts.length
+      ? h("ul", {}, digest.alerts.map((a) => h("li", {}, h("span", { class: `badge ${a.severity === "critical" ? "bad" : ""}` }, a.direction), " ", a.note)))
+      : h("div", { class: "empty" }, "Nothing unusual in the last 7 days.")));
 }
 
 // ---- plan and billing ------------------------------------------------------------------

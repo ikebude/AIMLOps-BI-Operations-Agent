@@ -1,0 +1,156 @@
+"""Round 2: alerts and the weekly summary on a business's own uploaded data."""
+
+from __future__ import annotations
+
+import random
+import sqlite3
+from datetime import date, timedelta
+from pathlib import Path
+
+import pytest
+from fastapi.testclient import TestClient
+
+from src.bi_agent import own_monitor
+from src.bi_agent.api import app
+from src.bi_agent.workspaces import get_control_plane
+
+PASSWORD = "correct horse battery"
+DEFS = {
+    "status": "confirmed",
+    "tables": {
+        "shop_sales": {
+            "date_column": "date_",
+            "measures": {
+                "amount_ngn": {"column": "amount_ngn", "label": "sales", "agg": "sum"},
+                "qty": {"column": "qty", "label": "units", "agg": "sum"},
+            },
+            "dimensions": {"branch": {"column": "branch", "label": "branch", "values": ["Ikeja", "Lekki", "Abuja"]}},
+        }
+    },
+}
+
+
+def _db(path: Path, days: int = 60, drop_day: date | None = None) -> Path:
+    rng = random.Random(1)
+    with sqlite3.connect(path) as conn:
+        conn.execute("CREATE TABLE shop_sales (date_ TEXT, branch TEXT, qty INTEGER, amount_ngn REAL)")
+        start = date(2025, 6, 30) - timedelta(days=days - 1)
+        for i in range(days):
+            day = start + timedelta(days=i)
+            for branch in ("Ikeja", "Lekki", "Abuja"):
+                amount = rng.uniform(90_000, 110_000)
+                if branch == "Lekki" and day == drop_day:
+                    amount = 20_000
+                conn.execute("INSERT INTO shop_sales VALUES (?, ?, ?, ?)", (day.isoformat(), branch, rng.randint(8, 12), amount))
+    return path
+
+
+def test_a_sharp_drop_at_one_branch_is_flagged(tmp_path: Path) -> None:
+    db = _db(tmp_path / "d.db", drop_day=date(2025, 6, 28))
+    alerts = own_monitor.detect(DEFS, db)
+    assert len(alerts) == 1
+    a = alerts[0]
+    assert (a["date"], a["value"], a["direction"]) == ("2025-06-28", "Lekki", "drop")
+    assert a["note"].startswith("Sales for Lekki on 2025-06-28 came to ₦20,000, 80% below the usual")
+
+
+def test_ordinary_days_raise_nothing(tmp_path: Path) -> None:
+    assert own_monitor.detect(DEFS, _db(tmp_path / "d.db")) == []
+
+
+def test_too_little_history_raises_nothing(tmp_path: Path) -> None:
+    db = _db(tmp_path / "d.db", days=15, drop_day=date(2025, 6, 28))
+    assert own_monitor.detect(DEFS, db) == []
+
+
+def test_unconfirmed_meanings_raise_nothing(tmp_path: Path) -> None:
+    db = _db(tmp_path / "d.db", drop_day=date(2025, 6, 28))
+    assert own_monitor.detect({**DEFS, "status": "draft"}, db) == []
+    assert own_monitor.weekly_digest({**DEFS, "status": "draft"}, db)["available"] is False
+
+
+def test_only_checked_names_reach_sql(tmp_path: Path) -> None:
+    db = _db(tmp_path / "d.db")
+    bad = {"status": "confirmed", "tables": {"shop_sales": {**DEFS["tables"]["shop_sales"], "date_column": "date_; DROP TABLE x"}}}
+    with pytest.raises(ValueError):
+        own_monitor.detect(bad, db)
+
+
+def test_weekly_summary_compares_with_the_week_before(tmp_path: Path) -> None:
+    db = _db(tmp_path / "d.db", drop_day=date(2025, 6, 28))
+    digest = own_monitor.weekly_digest(DEFS, db, "Ada Stores")
+    assert digest["available"] and digest["title"] == "Weekly summary for Ada Stores"
+    [table] = digest["tables"]
+    assert table["period"] == {"from": "2025-06-24", "to": "2025-06-30"}
+    sales = next(m for m in table["measures"] if m["measure"] == "sales")
+    with sqlite3.connect(db) as conn:
+        expected = conn.execute(
+            "SELECT SUM(amount_ngn) FROM shop_sales WHERE date_ >= '2025-06-24' AND date_ <= '2025-06-30'"
+        ).fetchone()[0]
+    assert sales["this_week"] == round(expected, 2)
+    assert sales["top_movers"][0]["value"] == "Lekki"
+    assert digest["text"].startswith("Sales: ₦")
+    assert "Unusual days:" in digest["text"] and "Lekki" in digest["text"]
+
+
+# ---- Through the API -----------------------------------------------------------------------
+
+
+@pytest.fixture()
+def client(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> TestClient:
+    monkeypatch.setenv("BI_AGENT_CONTROL_DB", str(tmp_path / "control.db"))
+    monkeypatch.setenv("BI_AGENT_WORKSPACE_DIR", str(tmp_path / "workspaces"))
+    for name in ("BI_AGENT_API_KEY", "BI_AGENT_SMTP_HOST", "BI_AGENT_BILLING_ENFORCE"):
+        monkeypatch.delenv(name, raising=False)
+    return TestClient(app)
+
+
+def _csv(drop_day: date) -> bytes:
+    rng = random.Random(3)
+    lines = ["Sale Date,Branch,Qty,Amount (NGN)"]
+    day = date(2025, 5, 1)
+    while day <= date(2025, 6, 30):
+        for branch in ("Ikeja", "Lekki", "Abuja"):
+            amount = 20_000 if (branch == "Lekki" and day == drop_day) else rng.randint(90_000, 110_000)
+            lines.append(f"{day.strftime('%d/%m/%Y')},{branch},{rng.randint(8, 12)},\"₦{amount:,}\"")
+        day += timedelta(days=1)
+    return ("\n".join(lines) + "\n").encode()
+
+
+def test_alerts_and_summary_use_uploaded_data_once_meanings_are_confirmed(client: TestClient) -> None:
+    r = client.post("/v1/auth/signup", json={"email": "ada@b.co", "password": PASSWORD, "workspace_name": "Ada Stores"})
+    token, ws = r.json()["token"], r.json()["workspace"]["id"]
+    h = {"Authorization": f"Bearer {token}", "X-Workspace-Id": ws}
+    up = client.put(f"/v1/workspaces/{ws}/datasets/sales", content=_csv(date(2025, 6, 27)), headers={**h, "Content-Type": "text/csv"})
+    assert up.status_code == 201, up.text
+    client.delete(f"/v1/workspaces/{ws}/demo-data", headers=h)
+    assert client.get("/v1/kpis/anomalies", headers=h).status_code == 409  # meanings not confirmed yet
+
+    assert client.post(f"/v1/workspaces/{ws}/definitions/confirm", headers=h).status_code == 200
+    alerts = client.get("/v1/kpis/anomalies", headers=h).json()
+    assert alerts["source"] == "your_data"
+    assert any(a["value"] == "Lekki" and a["date"] == "2025-06-27" for a in alerts["anomalies"])
+    digest = client.get("/v1/digest/weekly", headers=h).json()
+    assert digest["source"] == "your_data" and digest["title"] == "Weekly summary for Ada Stores"
+
+
+def test_weekly_emails_go_to_owners_who_want_them(client: TestClient) -> None:
+    owner = client.post("/v1/auth/signup", json={"email": "ada@b.co", "password": PASSWORD, "workspace_name": "Ada Stores"}).json()
+    ws = owner["workspace"]["id"]
+    h = {"Authorization": f"Bearer {owner['token']}", "X-Workspace-Id": ws}
+    client.put(f"/v1/workspaces/{ws}/datasets/sales", content=_csv(date(2025, 6, 27)), headers={**h, "Content-Type": "text/csv"})
+    client.post(f"/v1/workspaces/{ws}/definitions/confirm", headers=h)
+    analyst = client.post("/v1/auth/signup", json={"email": "bola@b.co", "password": PASSWORD, "workspace_name": "B"}).json()
+    client.post(f"/v1/workspaces/{ws}/members", json={"email": "bola@b.co", "role": "analyst"}, headers=h)
+
+    assert own_monitor.send_digests() == 1
+    with get_control_plane()._conn() as conn:
+        rows = conn.execute("SELECT to_email, subject, body FROM outbox WHERE subject LIKE 'Weekly%'").fetchall()
+    assert [r["to_email"] for r in rows] == ["ada@b.co"]
+    assert "Sales" in rows[0]["body"] and "Your account" in rows[0]["body"]
+
+    off = client.put("/v1/me/preferences", json={"weekly_digest": False}, headers={"Authorization": f"Bearer {owner['token']}"})
+    assert off.status_code == 200
+    assert client.get("/v1/me", headers={"Authorization": f"Bearer {owner['token']}"}).json()["user"]["weekly_digest"] is False
+    assert own_monitor.send_digests() == 0
+    assert analyst["user"]["weekly_digest"] is True

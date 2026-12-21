@@ -32,6 +32,9 @@ TABLE = "shop_sales"
 QUESTIONS_PATH = ROOT_DIR / "config" / "own_data_questions.json"
 # Written after the stage 4 changes and NOT used to change the compiler: the honest number.
 UNSEEN_PATH = ROOT_DIR / "config" / "own_data_questions_unseen.json"
+# Round 2: the unseen set above was used to find round 2's fixes, so it is no longer unseen.
+# These 20 were written after round 2's changes and are not used to change the compiler.
+ROUND3_PATH = ROOT_DIR / "config" / "own_data_questions_round3.json"
 
 PRODUCTS = [
     ("Garri", "Food", 2000),
@@ -131,7 +134,8 @@ def run(output: Path | None = None, questions_path: Path = QUESTIONS_PATH) -> Di
 if __name__ == "__main__":
     for label, path, out in (
         ("Own-data questions (used while improving)", QUESTIONS_PATH, ROOT_DIR / "reports" / "own_data_eval.json"),
-        ("Own-data questions (unseen)", UNSEEN_PATH, ROOT_DIR / "reports" / "own_data_eval_unseen.json"),
+        ("Own-data questions (unseen in round 1, used in round 2)", UNSEEN_PATH, ROOT_DIR / "reports" / "own_data_eval_unseen.json"),
+        ("Own-data questions (fresh, round 3)", ROUND3_PATH, ROOT_DIR / "reports" / "own_data_eval_round3.json"),
     ):
         s = run(output=out, questions_path=path)
         print(f"{label}: {s['questions_correct']}/{s['questions_total']} ({s['accuracy_pct']}%)")
