@@ -24,6 +24,21 @@ What happens to the file:
 
 `GET /v1/workspaces/{id}/datasets` lists the datasets; `DELETE .../datasets/{name}` removes one.
 
+### From Google Sheets
+
+`POST /v1/workspaces/{id}/datasets/{name}/google-sheet` with `{"url": "<link to the sheet>"}`
+imports one tab: the one in the link (`#gid=...`) or the first tab. Share the sheet as
+"Anyone with the link can view" first; a private sheet gets a clear error, not a partial import.
+
+`POST /v1/workspaces/{id}/datasets/{name}/refresh` fetches the same tab again. If every column
+the confirmed definitions use is still there, the definitions stay confirmed (row count, latest
+date and category values are updated). If columns were renamed or removed, the table goes back
+to a draft for the owner to check.
+
+The server only accepts `https://docs.google.com/spreadsheets/d/...` links, builds the CSV
+export address itself, follows redirects only to Google's download hosts, and stops at 20 MB or
+20 seconds. `GET .../datasets` shows each dataset's source (demo, upload or Google Sheet).
+
 ## 2. Check the draft definitions
 
 Each upload writes a draft (`GET /v1/workspaces/{id}/definitions`):
@@ -68,7 +83,8 @@ once it is removed; they come to uploaded data in a later stage.
 
 ## Not in this stage
 
-- Live connections to Google Sheets or Postgres (stage 3b): they need connection secrets stored
-  safely and outbound network rules.
+- Postgres connections: they need connection passwords stored safely and outbound network
+  rules, so they move to the security stage.
+- Automatic scheduled refresh of Google Sheets (refresh is on request for now).
 - Joining two datasets in one question.
 - A screen for checking the draft (stage 5, the product interface).
