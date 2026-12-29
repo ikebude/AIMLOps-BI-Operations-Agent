@@ -128,21 +128,21 @@ class SemanticPatternCompiler:
         col = f"{alias}.sale_date" if alias else "sale_date"
 
         # Specific ISO date (YYYY-MM-DD)
-        date_match = re.search(r"\b(202[45]-\d{2}-\d{2})\b", q_lower)
+        date_match = re.search(r"\b(20[0-9][0-9]-\d{2}-\d{2})\b", q_lower)
         if date_match:
             clauses.append(f"{col} = '{date_match.group(1)}'")
             return clauses
 
         # Specific Month + Year (e.g. "december 2025", "november 2024")
         for m_name, m_num in MONTH_MAP.items():
-            m_yr = re.search(rf"\b{m_name}\s+(202[45])\b", q_lower)
+            m_yr = re.search(rf"\b{m_name}\s+(20[0-9][0-9])\b", q_lower)
             if m_yr:
                 yr = m_yr.group(1)
                 clauses.append(f"STRFTIME('%Y-%m', {col}) = '{yr}-{m_num}'")
                 return clauses
 
         # Quarter + Year (e.g. "q4 2025", "q1 2024", "fourth quarter of 2025")
-        q_match = re.search(r"\bq([1-4])\s+(202[45])\b", q_lower)
+        q_match = re.search(r"\bq([1-4])\s+(20[0-9][0-9])\b", q_lower)
         if q_match:
             q_num = int(q_match.group(1))
             yr = q_match.group(2)
@@ -154,7 +154,7 @@ class SemanticPatternCompiler:
             return clauses
 
         # Half-year (H1/H2)
-        h_match = re.search(r"\bh([12])\s+(202[45])\b", q_lower)
+        h_match = re.search(r"\bh([12])\s+(20[0-9][0-9])\b", q_lower)
         if h_match:
             h_num = int(h_match.group(1))
             yr = h_match.group(2)
@@ -165,7 +165,7 @@ class SemanticPatternCompiler:
             return clauses
 
         # Single Year (when not doing a YoY comparison across both years)
-        years_found = re.findall(r"\b(202[45])\b", q_lower)
+        years_found = re.findall(r"\b(20[0-9][0-9])\b", q_lower)
         unique_years = sorted(set(years_found))
         if len(unique_years) == 1 and "yoy" not in q_lower and "year-over-year" not in q_lower and "year over year" not in q_lower:
             clauses.append(f"STRFTIME('%Y', {col}) = '{unique_years[0]}'")

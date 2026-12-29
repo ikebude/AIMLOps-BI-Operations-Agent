@@ -54,3 +54,18 @@ export async function api(method, path, { json, body, headers, workspace } = {})
   }
   return data;
 }
+
+// Save a file the server sends (exports, activity CSV) without putting the token in a link.
+export async function download(path, filename) {
+  const res = await fetch(path, { headers: session.token ? { Authorization: `Bearer ${session.token}` } : {}, credentials: "omit" });
+  if (!res.ok) {
+    let data = null;
+    try { data = await res.json(); } catch { data = null; }
+    throw new ApiError(res.status, detailText(data, res.status));
+  }
+  const url = URL.createObjectURL(await res.blob());
+  const a = document.createElement("a");
+  a.href = url; a.download = filename;
+  document.body.append(a); a.click(); a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+}

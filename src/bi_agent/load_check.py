@@ -107,7 +107,7 @@ def run() -> Dict[str, Any]:
     try:
         status, body, _ = _post(
             f"{base}/v1/auth/signup",
-            {"email": "load@example.com", "password": "load-check-password-1", "workspace_name": "Load"},
+            {"email": "load@example.com", "password": "speed check passphrase 1", "workspace_name": "Load"},
         )
         if status != 201:
             raise SystemExit(f"sign-up failed with {status}")

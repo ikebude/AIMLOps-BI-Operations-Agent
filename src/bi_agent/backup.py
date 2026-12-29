@@ -57,6 +57,27 @@ def make_backup(backup_dir: Path, keep: int = 14) -> Path:
     return out
 
 
+def drill(archive: Path) -> dict:
+    """Open a backup the way a restore would and check every database in it is whole.
+
+    A backup that was never opened is a hope, not a backup. Returns {file: tables}; raises on damage.
+    """
+    counts = {}
+    with tempfile.TemporaryDirectory() as tmp:
+        with tarfile.open(archive, "r:gz") as tar:
+            tar.extractall(tmp, filter="data")
+        for db in sorted(Path(tmp).rglob("*.db")):
+            with sqlite3.connect(f"file:{db.as_posix()}?mode=ro", uri=True) as conn:
+                verdict = conn.execute("PRAGMA integrity_check").fetchone()[0]
+                if verdict != "ok":
+                    raise RuntimeError(f"{db.name} in {archive.name} is damaged: {verdict}")
+                tables = conn.execute("SELECT COUNT(*) FROM sqlite_master WHERE type = 'table'").fetchone()[0]
+            counts[str(db.relative_to(tmp))] = tables
+    if not any(name.endswith("control.db") for name in counts):
+        raise RuntimeError(f"{archive.name} has no accounts database")
+    return counts
+
+
 def _prune(backup_dir: Path, keep: int) -> List[Path]:
     archives = sorted(backup_dir.glob("bi-agent-*.tar.gz"))
     removed = archives[: max(0, len(archives) - keep)]

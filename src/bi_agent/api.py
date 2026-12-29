@@ -2,15 +2,23 @@
 
 from __future__ import annotations
 
+import csv
+import io
+import json
 import os
+import re
 import secrets
+import shutil
+import sqlite3
+import zipfile
+from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional
 
 from dataclasses import dataclass
 from pathlib import Path
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request
-from fastapi.responses import JSONResponse, RedirectResponse
+from fastapi.responses import HTMLResponse, JSONResponse, PlainTextResponse, RedirectResponse, Response
 from fastapi.staticfiles import StaticFiles
 from fastapi.security import APIKeyHeader, HTTPAuthorizationCredentials, HTTPBearer
 from pydantic import BaseModel, Field
@@ -23,7 +31,7 @@ from src.bi_agent.accounts import (
     AccountError,
     User,
 )
-from src.bi_agent import billing, datasets, mail, own_monitor, ratelimit, sheets
+from src.bi_agent import billing, datasets, holidays, legal, mail, own_monitor, ratelimit, reqctx, sheets
 from src.bi_agent.bodylimit import BodySizeLimit
 from src.bi_agent.datasets import DatasetError
 from src.bi_agent.engine import BIOperationsEngine
@@ -32,10 +40,40 @@ from src.bi_agent.seed import RetailDatabase, seed_all
 from src.bi_agent.sql_guard import MAX_SQL_CHARS
 from src.bi_agent.workspaces import get_control_plane, get_runtime, workspace_data_dir
 
+# The interactive API pages are for developers; on a live server they only show attackers the map.
+_PRODUCTION = os.getenv("BI_AGENT_ENV", "").strip().lower() == "production"
 app = FastAPI(
     title="BI Operations Agent API",
-    description="Governed NL-to-SQL over a semantic layer, rolling 28-day MAD KPI anomaly detection, and automated weekly executive digests.",
-    version="1.0.0",
+    description="Plain-English questions over your business data, unusual-day alerts and weekly summaries.",
+    version="1.1.0",
+    docs_url=None if _PRODUCTION else "/docs",
+    redoc_url=None if _PRODUCTION else "/redoc",
+    openapi_url=None if _PRODUCTION else "/openapi.json",
+)
+
+LEGAL = legal.Legal(
+    prefix="BI_AGENT",
+    product="BI Operations Agent",
+    what_it_does=(
+        "BI Operations Agent reads the sales and operations data you upload or link (CSV, Excel or a Google Sheet), "
+        "answers questions about it in plain English, flags unusual days and sends a weekly summary."
+    ),
+    data_kept=[
+        "Account details: your email address, a one-way hash of your password, and when and where you signed in.",
+        "Your business data: the files and sheets you upload or link, the column meanings you confirm and the "
+        "questions you ask.",
+        "Billing: your plan, payments and Paystack references. Card details go to Paystack and never reach us.",
+        "An activity log of important actions (sign-ins, uploads, changes to people and keys), with the address "
+        "and browser they came from.",
+    ],
+    processors=[
+        "Paystack (Nigeria) takes payments.",
+        "Our email provider delivers sign-in, invitation and summary emails.",
+        "If this server is set to use an AI model for questions it can't answer by itself, the question and your "
+        "column names (not your rows) are sent to that model's provider. The answer page says when this happened.",
+        "Our hosting provider runs the server and stores the backups.",
+    ],
+    public_url_env="BI_AGENT_PUBLIC_URL",
 )
 
 # JSON requests are small; only dataset uploads may be large, and they have their own 20 MB cap.
@@ -55,7 +93,14 @@ APP_CSP = (
 
 @app.middleware("http")
 async def _security_headers(request: Request, call_next):  # type: ignore[no-untyped-def]
-    response = await call_next(request)
+    request_id = reqctx.new_request_id(request.headers.get("x-request-id"))
+    token = reqctx.set_meta(request_id, ratelimit.client_ip(request), request.headers.get("user-agent"))
+    try:
+        response = await call_next(request)
+    finally:
+        reqctx.reset(token)
+    # Quote this id when something goes wrong; the server's logs and the audit log carry it too.
+    response.headers["X-Request-Id"] = request_id
     response.headers.setdefault("X-Content-Type-Options", "nosniff")
     response.headers.setdefault("Referrer-Policy", "no-referrer")
     response.headers.setdefault("X-Frame-Options", "DENY")
@@ -65,6 +110,8 @@ async def _security_headers(request: Request, call_next):  # type: ignore[no-unt
     response.headers.setdefault("Cross-Origin-Opener-Policy", "same-origin")
     if request.url.path == "/" or request.url.path.startswith("/app"):
         response.headers["Content-Security-Policy"] = APP_CSP
+    elif request.url.path.startswith("/legal/"):
+        response.headers["Content-Security-Policy"] = "default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'"
     if request.url.path.startswith("/v1/"):
         response.headers.setdefault("Cache-Control", "no-store")
     return response
@@ -73,6 +120,19 @@ async def _security_headers(request: Request, call_next):  # type: ignore[no-unt
 @app.get("/", include_in_schema=False)
 def _root() -> RedirectResponse:
     return RedirectResponse(url="/app/", status_code=307)
+
+
+@app.get("/legal/{page}", include_in_schema=False)
+def _legal_page(page: str) -> HTMLResponse:
+    render = {"terms": LEGAL.terms, "privacy": LEGAL.privacy, "refunds": LEGAL.refunds}.get(page)
+    if render is None:
+        raise HTTPException(status_code=404, detail="Not found")
+    return HTMLResponse(render())
+
+
+@app.get("/.well-known/security.txt", include_in_schema=False)
+def _security_txt() -> PlainTextResponse:
+    return PlainTextResponse(LEGAL.security_txt())
 
 
 if WEB_DIR.is_dir():
@@ -237,6 +297,10 @@ class AskResponse(BaseModel):
     guard_reason: Optional[str] = None
     provider: str
     cost_usd: Optional[float] = None  # None: LLM provider, cost not metered
+    # The newest date in the data the answer used, and one plain line on how it was worked out,
+    # so nobody reads "this month" as today's figures when the last upload was weeks ago.
+    data_through: Optional[str] = None
+    method: Optional[str] = None
 
 
 @app.get("/health")
@@ -261,8 +325,37 @@ def ask_question(
         raise HTTPException(status_code=400, detail="Question must not be empty.")
     if ctx.workspace_id:
         billing.count_question(get_control_plane(), ctx.workspace_id)
-    _, engine, _ = _components_for(ctx)
-    return engine.ask(payload.question)
+    db, engine, _ = _components_for(ctx)
+    result = engine.ask(payload.question)
+    if result.get("sql"):
+        result.update(_answer_context(ctx, db, result))
+    return result
+
+
+_DEMO_DATES = {"daily_sales": "sale_date"}
+
+
+def _answer_context(ctx: DataContext, db: RetailDatabase, result: Dict[str, Any]) -> Dict[str, Any]:
+    own = _own_definitions(ctx)
+    dated = ({t: d["date_column"] for t, d in own["tables"].items() if d.get("date_column")} if own else _DEMO_DATES)
+    sql = str(result["sql"])
+    used = [t for t in dated if re.search(rf"\b{re.escape(t)}\b", sql)]
+    latest: Optional[str] = None
+    for table in used:
+        try:
+            _, rows = db.execute_query(f"SELECT MAX({dated[table]}) AS d FROM {table}")
+        except Exception:  # noqa: BLE001 - a missing date never blocks the answer
+            continue
+        value = rows[0].get("d") if rows else None
+        if value and (latest is None or str(value) > latest):
+            latest = str(value)[:10]
+    names = ", ".join(used) or "your data"
+    if result.get("provider") == "semantic_compiler":
+        method = f"Worked out from {names} with a fixed set of rules; 'Show the SQL' has the exact query."
+    else:
+        method = (f"The query was written by an AI model ({result.get('provider')}) from your question and column names, "
+                  f"then checked by the safety guard before it ran on {names}.")
+    return {"data_through": latest, "method": method}
 
 
 @app.get("/v1/kpis/anomalies")
@@ -564,9 +657,129 @@ def revoke_api_key(workspace_id: str, key_id: int, user: User = Depends(require_
 
 
 @app.get("/v1/workspaces/{workspace_id}/audit")
-def workspace_audit(workspace_id: str, user: User = Depends(require_user)) -> Dict[str, Any]:
+def workspace_audit(
+    workspace_id: str, format: str = Query("json", pattern="^(json|csv)$"), user: User = Depends(require_user)
+) -> Any:
     require_owner(workspace_id, user)
-    return {"entries": get_control_plane().audit_entries(workspace_id=workspace_id)}
+    entries = get_control_plane().audit_entries(workspace_id=workspace_id, limit=5000 if format == "csv" else 200)
+    if format == "json":
+        return {"entries": entries}
+    out = io.StringIO()
+    writer = csv.writer(out)
+    writer.writerow(["time_utc", "user_id", "action", "detail", "ip", "browser", "request_id"])
+    for e in entries:
+        when = datetime.fromtimestamp(e["at"], tz=timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
+        writer.writerow([when, e["actor_user_id"], e["action"], _csv_safe(e["detail"]), e["ip"],
+                         _csv_safe(e["user_agent"]), e["request_id"]])
+    return Response(out.getvalue(), media_type="text/csv",
+                    headers={"Content-Disposition": f'attachment; filename="activity-{workspace_id}.csv"'})
+
+
+def _csv_safe(value: Any) -> Any:
+    """Spreadsheets run cells that start with = + - @; a leading quote keeps them as text."""
+    if isinstance(value, str) and value[:1] in ("=", "+", "-", "@", "\t", "\r"):
+        return "'" + value
+    return value
+
+
+# ---- Where you're signed in, leaving, and taking your data --------------------------------
+
+
+@app.get("/v1/me/sessions")
+def my_sessions(creds: Optional[HTTPAuthorizationCredentials] = Depends(_bearer)) -> Dict[str, Any]:
+    user = require_user(creds)
+    return {"sessions": get_control_plane().list_sessions(user, creds.credentials)}  # type: ignore[union-attr]
+
+
+@app.delete("/v1/me/sessions/{session_id}", status_code=204)
+def end_my_session(session_id: str, user: User = Depends(require_user)) -> None:
+    get_control_plane().end_session(user, session_id)
+
+
+@app.post("/v1/me/sessions/end-others")
+def end_other_sessions(creds: Optional[HTTPAuthorizationCredentials] = Depends(_bearer)) -> Dict[str, Any]:
+    user = require_user(creds)
+    return {"ended": get_control_plane().end_other_sessions(user, creds.credentials)}  # type: ignore[union-attr]
+
+
+class DeleteAccount(BaseModel):
+    password: str = Field(..., max_length=MAX_PASSWORD_LEN)
+    confirm: str = Field(..., max_length=20, description="Type DELETE")
+
+
+class CloseWorkspace(BaseModel):
+    confirm_name: str = Field(..., max_length=MAX_NAME_LEN * 2)
+
+
+def _delete_workspace_data(workspace_id: str) -> None:
+    get_runtime().invalidate(workspace_id)
+    shutil.rmtree(workspace_data_dir(workspace_id), ignore_errors=True)
+
+
+@app.post("/v1/me/delete")
+def delete_account(payload: DeleteAccount, request: Request, user: User = Depends(require_user)) -> Dict[str, Any]:
+    """Delete the account and every workspace only this person is in. Asks for the password."""
+    ratelimit.enforce(ratelimit.AUTH_LIMIT, ratelimit.client_ip(request))
+    control = get_control_plane()
+    if payload.confirm != "DELETE":
+        raise HTTPException(status_code=422, detail="Type DELETE to confirm")
+    if not control.check_password(user, payload.password):
+        raise HTTPException(status_code=403, detail="Your password is wrong")
+    to_delete, blocked = control.deletion_plan(user)
+    if blocked:
+        raise HTTPException(status_code=409, detail="Make someone else an owner of these workspaces first: " + ", ".join(blocked))
+    for ws_id in to_delete:
+        _delete_workspace_data(ws_id)
+        control.delete_workspace(user, ws_id)
+    control.delete_user(user)
+    return {"detail": "Your account is deleted.", "workspaces_deleted": len(to_delete)}
+
+
+@app.post("/v1/workspaces/{workspace_id}/close")
+def close_workspace(workspace_id: str, payload: CloseWorkspace, user: User = Depends(require_user)) -> Dict[str, Any]:
+    """Delete the workspace and everything in it. The owner types its name to confirm."""
+    require_owner(workspace_id, user)
+    control = get_control_plane()
+    workspace = control.get_workspace(workspace_id)
+    if workspace is None or payload.confirm_name.strip() != workspace.name:
+        raise HTTPException(status_code=422, detail="Type the workspace's name exactly to close it")
+    _delete_workspace_data(workspace_id)
+    control.delete_workspace(user, workspace_id)
+    return {"detail": f"Closed {workspace.name} and deleted its data."}
+
+
+@app.get("/v1/workspaces/{workspace_id}/export")
+def export_workspace(workspace_id: str, user: User = Depends(require_user)) -> Response:
+    """Everything this workspace holds, as a zip: each of your tables as CSV, meanings, people and activity."""
+    require_owner(workspace_id, user)
+    control = get_control_plane()
+    workspace = control.get_workspace(workspace_id)
+    data_dir, db_file = _workspace_files(workspace_id)
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
+        if db_file.exists():
+            with sqlite3.connect(f"file:{db_file.as_posix()}?mode=ro", uri=True) as conn:
+                for table in datasets.list_tables(db_file):
+                    if table in datasets.DEMO_TABLES:
+                        continue
+                    cur = conn.execute(f"SELECT * FROM {table}")  # table names come from list_tables
+                    out = io.StringIO()
+                    writer = csv.writer(out)
+                    writer.writerow([d[0] for d in cur.description])
+                    for row in cur:
+                        writer.writerow([_csv_safe(v) for v in row])
+                    zf.writestr(f"tables/{table}.csv", out.getvalue())
+        zf.writestr("column_meanings.json", json.dumps(datasets.load_definitions(data_dir), indent=2))
+        zf.writestr("closed_days.json", json.dumps(holidays.load_extra(data_dir), indent=2))
+        zf.writestr("workspace.json", json.dumps({
+            "workspace": {"id": workspace_id, "name": workspace.name if workspace else ""},
+            "members": [{"email": m["email"], "role": m["role"]} for m in control.members(workspace_id)],
+            "plan": billing.subscription(control, workspace_id),
+            "activity": control.audit_entries(workspace_id=workspace_id, limit=5000),
+        }, indent=2, default=str))
+    control.log(user, workspace_id, "workspace.export", None)
+    return Response(buf.getvalue(), media_type="application/zip",
+                    headers={"Content-Disposition": f'attachment; filename="bi-agent-{workspace_id}.zip"'})
 
 
 # ---- Platform admin ---------------------------------------------------------------------
@@ -655,6 +868,11 @@ def _ingest(
     defs = datasets.update_definitions_after_load(data_dir, db_file, stored["table"], types)
     get_runtime().invalidate(workspace_id)
     stored["definitions_status"] = defs["status"]
+    notes = list(typed.attrs.get("notes") or [])
+    header_row = int(frame.attrs.get("header_row") or 0)
+    if header_row:
+        notes.insert(0, f"The table starts on line {header_row + 1}; the lines above it (account details) were skipped.")
+    stored["notes"] = notes
     return stored
 
 
@@ -716,8 +934,14 @@ def delete_demo_data(workspace_id: str, user: User = Depends(require_user)) -> D
 @app.get("/v1/workspaces/{workspace_id}/definitions")
 def get_definitions(workspace_id: str, user: User = Depends(require_user)) -> Dict[str, Any]:
     _member_role(user, workspace_id)
-    data_dir, _ = _workspace_files(workspace_id)
-    return datasets.load_definitions(data_dir)
+    data_dir, db_file = _workspace_files(workspace_id)
+    defs = datasets.load_definitions(data_dir)
+    for table, t in (defs.get("tables") or {}).items():
+        try:  # the column list lets the page offer an order-number column
+            t["columns"] = [c["name"] for c in datasets.table_columns(db_file, table)]
+        except (DatasetError, sqlite3.Error):
+            t["columns"] = []
+    return defs
 
 
 @app.put("/v1/workspaces/{workspace_id}/definitions")
@@ -740,6 +964,41 @@ def confirm_definitions(workspace_id: str, user: User = Depends(require_user)) -
     get_runtime().invalidate(workspace_id)
     get_control_plane().log(user, workspace_id, "definitions.confirm", None)
     return defs
+
+
+class HolidayDay(BaseModel):
+    date: str = Field(..., max_length=10, description="YYYY-MM-DD")
+    name: str = Field("Closed", max_length=60)
+
+
+class HolidayList(BaseModel):
+    days: List[HolidayDay] = Field(default_factory=list, max_length=holidays.MAX_EXTRA)
+
+
+@app.get("/v1/workspaces/{workspace_id}/holidays")
+def get_holidays(workspace_id: str, user: User = Depends(require_user)) -> Dict[str, Any]:
+    """Days alerts leave alone: Nigerian public holidays plus the days this workspace added."""
+    _member_role(user, workspace_id)
+    data_dir, _ = _workspace_files(workspace_id)
+    year = datetime.now(timezone.utc).year
+    national = holidays.national([year, year + 1])
+    return {
+        "yours": holidays.load_extra(data_dir),
+        "national": [{"date": d.isoformat(), "name": n} for d, n in sorted(national.items())],
+        "note": "Muslim holiday dates are the expected ones; add any day the Government declares.",
+    }
+
+
+@app.put("/v1/workspaces/{workspace_id}/holidays")
+def put_holidays(workspace_id: str, payload: HolidayList, user: User = Depends(require_user)) -> Dict[str, Any]:
+    require_owner(workspace_id, user)
+    data_dir, _ = _workspace_files(workspace_id)
+    try:
+        saved = holidays.save_extra(data_dir, [d.model_dump() for d in payload.days])
+    except ValueError:
+        raise HTTPException(status_code=400, detail="Write each date as YYYY-MM-DD, for example 2027-03-10.")
+    get_control_plane().log(user, workspace_id, "holidays.edit", f"{len(saved)} days")
+    return {"yours": saved}
 
 
 class SheetImport(BaseModel):
@@ -785,6 +1044,7 @@ async def refresh_dataset(workspace_id: str, name: str, user: User = Depends(req
 
 class CheckoutRequest(BaseModel):
     plan: str = Field(..., max_length=20)
+    months: int = Field(1, description="1, 3 or 12; a year costs ten months")
 
 
 class VerifyRequest(BaseModel):
@@ -803,7 +1063,7 @@ async def billing_checkout(workspace_id: str, payload: CheckoutRequest, user: Us
     require_owner(workspace_id, user)
     callback = f"{mail.public_url()}/app/#/billing"
     return await run_in_threadpool(
-        billing.start_checkout, get_control_plane(), user, workspace_id, payload.plan, callback
+        billing.start_checkout, get_control_plane(), user, workspace_id, payload.plan, callback, payload.months
     )
 
 
@@ -818,7 +1078,8 @@ async def paystack_webhook(request: Request) -> Dict[str, Any]:
     """Paystack calls this after a payment. The signature proves the call came from Paystack."""
     raw = await request.body()
     ok = await run_in_threadpool(
-        billing.handle_webhook, get_control_plane(), raw, request.headers.get("x-paystack-signature", "")
+        billing.handle_webhook, get_control_plane(), raw, request.headers.get("x-paystack-signature", ""),
+        request.headers.get("paystack-signature", ""),
     )
     if not ok:
         raise HTTPException(status_code=401, detail="Bad signature")

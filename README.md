@@ -1,18 +1,47 @@
-# BI Operations Agent — Plain-English Analytics, Governed SQL & KPI Monitoring
+# BI Operations Agent
 
-> **One-line result:** Natural-language business intelligence agent backed by a governed YAML semantic layer, a sqlglot AST read-only SQL guard, and robust MAD z-score anomaly detection. On a **synthetic** 2-year Nigerian retail dataset (₦10.15B GMV) it scores **96.0% execution accuracy (48/50)** on its in-sample 50-question benchmark, **56.0% (14/25)** on 25 reworded held-out questions, and blocks **12/12** adversarial attacks (0 unsafe SQL executed) at **18.8 ms median latency** (p95 39.1 ms; machine-dependent).
+Ask questions about your business in plain English, get told when a day looks wrong, and get a
+short summary every Monday. Built for Nigerian shops, pharmacies, distributors and small chains
+that keep their sales in Excel, a POS export or a Google Sheet.
 
-**What it shows:** semantic-layer design, SQL safety engineering (AST validation, not regex), honest evaluation with a held-out set, robust anomaly detection, and a small FastAPI + Streamlit product around it. Python, sqlglot, SQLite, pandas, FastAPI, Streamlit, pytest, GitHub Actions.
+**For owners**
 
-| Streamlit UI (`img/ui_streamlit.png`) | KPI anomalies (`img/kpi_anomalies.png`) |
-|---|---|
-| ![Streamlit UI](img/ui_streamlit.png) | ![KPI Anomalies](img/kpi_anomalies.png) |
+- **Upload what you already have.** CSV, Excel or a Google Sheet link. Bank and POS exports that
+  start with account lines, amounts like `N15,000`, `25k` or `(2,000)`, dates like `03-DEC-26`,
+  and phones written `0803…`, `+234…` or `234…` are all read correctly.
+- **Ask, don't build dashboards.** "Total sales by branch last month", "how many sales in Lekki",
+  "top 3 products this year". Each answer says how far your data runs and how it was worked out,
+  with the exact query one click away.
+- **Alerts that know your week.** A day is compared with the same weekday in earlier weeks, so a
+  busy Saturday is not news, and Nigerian public holidays (and any closed day you add) are left
+  alone. Several bad days in a row are one alert, not five.
+- **Monday summary by email**, with the biggest movers and any unusual days.
+- **Your team, your rules.** Owners and analysts, invitations, API keys, an activity log you can
+  download, sign-ins you can end, and data you can export or delete at any time.
+- **Simple plans.** Paid ahead through Paystack for 1, 3 or 12 months (a year costs ten), with
+  reminders before a plan ends. Nothing renews by surprise.
 
-Benchmark summary chart (`img/hero.png`):
-
-![Benchmark summary chart](img/hero.png)
+**For whoever runs the server:** one Docker Compose file with HTTPS, a jobs container for
+emails, reminders and checked nightly backups, and settings for the Terms, Privacy and Refunds
+pages. Start with [docs/GOING_LIVE.md](docs/GOING_LIVE.md); people using it can read
+[docs/USER_GUIDE.md](docs/USER_GUIDE.md).
 
 ---
+
+## How it works, and how well
+
+> On a **synthetic** 2-year Nigerian retail dataset (₦10.15B GMV) the built-in compiler scores
+> **96.0% execution accuracy (48/50)** on its in-sample 50-question benchmark, **56.0% (14/25)**
+> on 25 reworded held-out questions, and blocks **12/12** adversarial attacks (0 unsafe SQL
+> executed) at **18.8 ms median latency** (p95 39.1 ms; machine-dependent). Numbers come from
+> `reports/eval_summary.json`, regenerated on every CI run.
+
+Questions become SQL through a governed semantic layer (no AI model needed), every query passes a
+sqlglot AST read-only guard before it runs, and alerts use a robust median/MAD score.
+
+| KPI anomalies (`img/kpi_anomalies.png`) | Benchmark summary (`img/hero.png`) |
+|---|---|
+| ![KPI Anomalies](img/kpi_anomalies.png) | ![Benchmark summary chart](img/hero.png) |
 
 ## Problem
 
@@ -138,7 +167,7 @@ pip install -r requirements.txt -c constraints.txt   # or: make install
 # 2. Run the 50-question benchmark and safety evaluation
 python -m src.bi_agent.evaluate
 
-# 3. Run the unit & integration test suite (227 tests, plus 2 browser tests)
+# 3. Run the unit & integration test suite (over 300 tests, plus the browser tests)
 pytest -v
 
 # 3b. Speed and load check on the real server (make load)
@@ -151,8 +180,8 @@ curl -s -X POST http://127.0.0.1:8000/v1/ask \
   -H "X-API-Key: $BI_AGENT_API_KEY" -H "Content-Type: application/json" \
   -d '{"question": "Show total revenue by region in 2025."}'
 
-# 5. Launch the Streamlit executive copilot dashboard
-streamlit run app.py --server.address 127.0.0.1
+# 5. The first Streamlit demo screen is kept in legacy/ (see legacy/README.md)
+pip install "streamlit>=1.28,<2" && streamlit run legacy/streamlit_app.py --server.address 127.0.0.1
 ```
 
 ---

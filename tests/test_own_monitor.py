@@ -30,17 +30,22 @@ DEFS = {
 }
 
 
-def _db(path: Path, days: int = 60, drop_day: date | None = None) -> Path:
-    rng = random.Random(1)
+def _db(path: Path, days: int = 60, drop_day: date | None = None, weekly: bool = False,
+        end: date = date(2025, 6, 30), seed: int = 1, all_drop: tuple = ()) -> Path:
+    rng = random.Random(seed)
     with sqlite3.connect(path) as conn:
         conn.execute("CREATE TABLE shop_sales (date_ TEXT, branch TEXT, qty INTEGER, amount_ngn REAL)")
-        start = date(2025, 6, 30) - timedelta(days=days - 1)
+        start = end - timedelta(days=days - 1)
         for i in range(days):
             day = start + timedelta(days=i)
             for branch in ("Ikeja", "Lekki", "Abuja"):
                 amount = rng.uniform(90_000, 110_000)
+                if weekly:  # busy Saturdays, quiet Sundays: a normal shop week
+                    amount *= 2.0 if day.weekday() == 5 else 0.5 if day.weekday() == 6 else 1.0
                 if branch == "Lekki" and day == drop_day:
                     amount = 20_000
+                if day in all_drop:
+                    amount = 15_000
                 conn.execute("INSERT INTO shop_sales VALUES (?, ?, ?, ?)", (day.isoformat(), branch, rng.randint(8, 12), amount))
     return path
 
@@ -51,7 +56,54 @@ def test_a_sharp_drop_at_one_branch_is_flagged(tmp_path: Path) -> None:
     assert len(alerts) == 1
     a = alerts[0]
     assert (a["date"], a["value"], a["direction"]) == ("2025-06-28", "Lekki", "drop")
-    assert a["note"].startswith("Sales for Lekki on 2025-06-28 came to ₦20,000, 80% below the usual")
+    assert a["note"].startswith("Sales for Lekki on 2025-06-28 came to ₦20,000, 80% below the usual for a Saturday")
+
+
+def test_a_normal_weekly_rhythm_raises_nothing(tmp_path: Path) -> None:
+    """Busy Saturdays and quiet Sundays are compared with earlier Saturdays and Sundays, not with Tuesdays."""
+    for seed in range(10):
+        assert own_monitor.detect(DEFS, _db(tmp_path / f"w{seed}.db", weekly=True, seed=seed)) == []
+
+
+def test_a_drop_on_a_busy_saturday_is_still_caught(tmp_path: Path) -> None:
+    alerts = own_monitor.detect(DEFS, _db(tmp_path / "d.db", weekly=True, drop_day=date(2025, 6, 28)))
+    assert [a["date"] for a in alerts] == ["2025-06-28"]
+    assert "usual for a Saturday" in alerts[0]["note"] and "Lekki" in alerts[0]["note"]
+
+
+def test_holidays_are_not_unusual_days(tmp_path: Path) -> None:
+    quiet = (date(2025, 12, 25), date(2025, 12, 26))
+    db = _db(tmp_path / "d.db", end=date(2025, 12, 28), all_drop=quiet)
+    assert own_monitor.detect(DEFS, db) == []
+
+
+def test_an_owner_added_closure_day_is_not_unusual(tmp_path: Path) -> None:
+    from src.bi_agent import holidays
+
+    db = _db(tmp_path / "d.db", all_drop=(date(2025, 6, 26),))
+    assert any(a["date"] == "2025-06-26" for a in own_monitor.detect(DEFS, db))
+    holidays.save_extra(tmp_path, [{"date": "2025-06-26", "name": "Stocktaking"}])
+    assert all(a["date"] != "2025-06-26" for a in own_monitor.detect(DEFS, db))
+
+
+def test_days_in_a_row_make_one_alert(tmp_path: Path) -> None:
+    db = _db(tmp_path / "d.db", all_drop=(date(2025, 6, 28), date(2025, 6, 29), date(2025, 6, 30)))
+    alerts = [a for a in own_monitor.detect(DEFS, db) if a["measure"] == "sales"]
+    assert len(alerts) == 1
+    a = alerts[0]
+    assert (a["date"], a["days_in_a_row"], a["since"]) == ("2025-06-30", 3, "2025-06-28")
+    assert "3 days in a row" in a["note"]
+    assert "Mostly from" in a["note"]  # every branch fell, so they are named in the business's alert
+
+
+def test_easter_and_fixed_holidays() -> None:
+    from src.bi_agent import holidays
+
+    assert holidays.easter(2026) == date(2026, 4, 5) and holidays.easter(2027) == date(2027, 3, 28)
+    cal = holidays.national([2027])
+    assert cal[date(2027, 3, 26)] == "Good Friday" and cal[date(2027, 3, 29)] == "Easter Monday"
+    assert cal[date(2027, 10, 1)] == "Independence Day"
+    assert holidays.near(date(2027, 12, 24), cal) == "Christmas Day"
 
 
 def test_ordinary_days_raise_nothing(tmp_path: Path) -> None:
@@ -154,3 +206,22 @@ def test_weekly_emails_go_to_owners_who_want_them(client: TestClient) -> None:
     assert client.get("/v1/me", headers={"Authorization": f"Bearer {owner['token']}"}).json()["user"]["weekly_digest"] is False
     assert own_monitor.send_digests() == 0
     assert analyst["user"]["weekly_digest"] is True
+
+
+def test_owners_add_closed_days_and_everyone_sees_the_holidays(client: TestClient) -> None:
+    owner = client.post("/v1/auth/signup", json={"email": "ada@b.co", "password": PASSWORD, "workspace_name": "Ada Stores"}).json()
+    ws = owner["workspace"]["id"]
+    h = {"Authorization": f"Bearer {owner['token']}"}
+    r = client.put(f"/v1/workspaces/{ws}/holidays", json={"days": [{"date": "2027-03-10", "name": "Stocktaking"}]}, headers=h)
+    assert r.status_code == 200 and r.json()["yours"] == [{"date": "2027-03-10", "name": "Stocktaking"}]
+    assert client.put(f"/v1/workspaces/{ws}/holidays", json={"days": [{"date": "10/03/2027"}]}, headers=h).status_code == 400
+
+    got = client.get(f"/v1/workspaces/{ws}/holidays", headers=h).json()
+    assert got["yours"][0]["name"] == "Stocktaking"
+    assert any(d["name"] == "Independence Day" for d in got["national"])
+
+    analyst = client.post("/v1/auth/signup", json={"email": "bola@b.co", "password": PASSWORD, "workspace_name": "B"}).json()
+    client.post(f"/v1/workspaces/{ws}/members", json={"email": "bola@b.co", "role": "analyst"}, headers=h)
+    ha = {"Authorization": f"Bearer {analyst['token']}"}
+    assert client.get(f"/v1/workspaces/{ws}/holidays", headers=ha).status_code == 200
+    assert client.put(f"/v1/workspaces/{ws}/holidays", json={"days": []}, headers=ha).status_code == 403

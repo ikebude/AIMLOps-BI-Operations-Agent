@@ -20,7 +20,10 @@ people it can have (invitations count), and how many of its own datasets it can 
 3. Online payments need a Paystack account. Put its secret key in `BI_AGENT_PAYSTACK_SECRET_KEY`
    (start with the `sk_test_` key) and set `BI_AGENT_PUBLIC_URL` to the app's real address.
 4. In the Paystack dashboard, set the webhook URL to
-   `https://<your address>/v1/billing/paystack/webhook`.
+   `https://<your address>/v1/billing/paystack/webhook`, and copy its webhook signing secret
+   (`whsec_...`) into `BI_AGENT_PAYSTACK_WEBHOOK_SECRET`. The server then checks the newer
+   `Paystack-Signature` header and refuses calls more than five minutes old. The older
+   `x-paystack-signature` header, signed with the secret key, is still accepted as a fallback.
 
 ## How a payment works
 
