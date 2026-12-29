@@ -146,7 +146,6 @@ jobs:
   # so a new advisory shows up here and on the run's summary rather than stopping every change.
   dependency-audit:
     runs-on: ubuntu-latest
-    continue-on-error: true
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -157,4 +156,6 @@ jobs:
       - name: pip-audit on the pinned versions
         run: |
           python -m pip install --upgrade pip pip-audit
-          pip-audit -r constraints.txt --desc on --progress-spinner off
+          if ! pip-audit -r constraints.txt --desc off --progress-spinner off; then
+            echo "::warning::pip-audit lists known holes in pinned packages (above). Check whether this app uses the affected part and whether a fixed version exists."
+          fi
