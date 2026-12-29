@@ -4,9 +4,13 @@ The retail monitor (monitor.py) knows the demo schema. This one works on whateve
 uploaded: every table with a date column and confirmed amounts.
 
 Alerts: for each amount, the daily total for the whole business and for each value of its small
-categories (up to MAX_SPLIT_VALUES, such as branches). A recent day is flagged when it is far from
-the usual level: a robust z-score of the day against the median and MAD of the trading days
-before it, and also a minimum change in percent, so a quiet line doesn't raise noise.
+categories (up to MAX_SPLIT_VALUES, such as branches). A recent day is compared only with the same
+weekday in the weeks before (Saturdays with Saturdays), because most shops have a weekly rhythm and
+a normal busy Saturday is not news. It is flagged when it is far from that usual level (a robust
+z-score against the median and MAD) and also changed by a minimum percent. Days on or next to a
+public holiday (holidays.py, plus days the owner adds) are neither flagged nor used as the usual.
+A run of unusual days is one alert ("third day in a row"), and when the whole business and a branch
+move together the branch is named inside the business's alert instead of raising its own.
 
 Weekly summary: the last 7 days against the 7 before, per amount, the biggest movers in each
 category, and the week's alerts, written as plain sentences.
@@ -27,9 +31,13 @@ from datetime import date, timedelta
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
-WINDOW_DAYS = 35          # trading days looked at
+from src.bi_agent import holidays
+
+WINDOW_DAYS = 63          # trading days looked at (about nine weeks)
 ALERT_DAYS = 7            # the most recent ones are checked
 MIN_BASELINE_DAYS = 14
+SAME_WEEKDAYS = 6         # the usual level is the median of up to six earlier same weekdays
+MIN_SAME_WEEKDAYS = 3
 Z_THRESHOLD = 3.0
 MIN_CHANGE = 0.30         # and at least 30% away from usual
 MAX_SPLIT_VALUES = 12
@@ -102,21 +110,29 @@ def _trading_days(conn: sqlite3.Connection, table: str, date_col: str) -> List[s
 def _check(values: List[float]) -> Tuple[float, float]:
     med = statistics.median(values)
     mad = statistics.median(abs(v - med) for v in values)
-    # A floor on the spread stops a perfectly flat history from flagging tiny wobbles.
-    sigma = max(1.4826 * mad, abs(med) * 0.05, 1e-9)
+    # A floor on the spread stops a perfectly flat history from flagging tiny wobbles; with only a
+    # few same-weekday points it is 10% of the usual level.
+    # Small counts (units, customers) jump around by about their square root on their own.
+    sigma = max(1.4826 * mad, abs(med) * 0.10, abs(med) ** 0.5, 1e-9)
     return med, sigma
 
 
+WEEKDAYS = ("Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday")
+
+
 def detect(defs: Dict[str, Any], db_file: Path) -> List[Dict[str, Any]]:
-    alerts: List[Dict[str, Any]] = []
+    raw: List[Dict[str, Any]] = []
+    data_dir = Path(db_file).parent
     with sqlite3.connect(f"file:{Path(db_file).as_posix()}?mode=ro", uri=True) as conn:
         for table, t in _tables(defs):
             date_col = t["date_column"]
             days = _trading_days(conn, table, date_col)
             if len(days) < MIN_BASELINE_DAYS + ALERT_DAYS:
                 continue  # too little history to know what usual looks like
+            parsed = {d: date.fromisoformat(d) for d in days}
+            cal = holidays.calendar(data_dir, {parsed[d].year for d in days})
             alert_days = days[-ALERT_DAYS:]
-            baseline_days = days[:-ALERT_DAYS]
+            baseline_days = [d for d in days[:-ALERT_DAYS] if not holidays.near(parsed[d], cal)]
             splits: List[Tuple[Optional[str], str, Optional[str]]] = [(None, "", None)]
             for d_key, d in (t.get("dimensions") or {}).items():
                 n_values = len(d.get("values") or [])
@@ -128,42 +144,74 @@ def detect(defs: Dict[str, Any], db_file: Path) -> List[Dict[str, Any]]:
                 m_label = _label(m, m_key)
                 for split_col, split_label, _ in splits:
                     data = _series(conn, table, date_col, m["column"], days[0], split_col)
-                    groups = sorted({g for (_, g) in data})
+                    groups = sorted({g for (_, g) in data}, key=lambda g: (g is not None, str(g)))
                     for group in groups:
-                        base = [data.get((day, group), 0.0) for day in baseline_days]
-                        if sum(1 for v in base if v) < MIN_BASELINE_DAYS // 2:
-                            continue  # too little history for this line
-                        med, sigma = _check(base)
                         for day in alert_days:
+                            when = parsed[day]
+                            if holidays.near(when, cal):
+                                continue
+                            same = [x for x in baseline_days if parsed[x].weekday() == when.weekday()][-SAME_WEEKDAYS:]
+                            base = [data.get((x, group), 0.0) for x in same]
+                            if len(base) < MIN_SAME_WEEKDAYS or sum(1 for v in base if v) < MIN_SAME_WEEKDAYS - 1:
+                                continue  # too few earlier same weekdays for this line
+                            med, sigma = _check(base)
                             obs = data.get((day, group), 0.0)
                             z = (obs - med) / sigma
                             change = (obs - med) / med if med else 0.0
                             if abs(z) < Z_THRESHOLD or abs(change) < MIN_CHANGE:
                                 continue
-                            subject = f"{m_label.capitalize()} for {group}" if group is not None else f"Total {m_label}"
-                            direction = "spike" if obs > med else "drop"
-                            word = "above" if obs > med else "below"
-                            alerts.append(
-                                {
-                                    "date": day,
-                                    "table": table,
-                                    "measure": m_label,
-                                    "split": split_label or None,
-                                    "value": group,
-                                    "observed": round(obs, 2),
-                                    "usual": round(med, 2),
-                                    "change_pct": round(100 * change, 1),
-                                    "robust_z": round(z, 2),
-                                    "direction": direction,
-                                    "severity": "critical" if abs(z) >= 6 else "warning",
-                                    "note": (
-                                        f"{subject} on {_day(day)} came to {fmt_value(obs, m['column'])}, "
-                                        f"{abs(round(100 * change))}% {word} the usual {fmt_value(med, m['column'])}."
-                                    ),
-                                }
-                            )
-    alerts.sort(key=lambda a: (a["date"], abs(a["robust_z"])), reverse=True)
-    return alerts[:MAX_ALERTS]
+                            raw.append({
+                                "date": day, "table": table, "measure": m_label, "column": m["column"],
+                                "split": split_label or None, "value": group, "observed": round(obs, 2),
+                                "usual": round(med, 2), "change_pct": round(100 * change, 1), "robust_z": round(z, 2),
+                                "direction": "spike" if obs > med else "drop", "weekday": WEEKDAYS[when.weekday()],
+                                "_order": days.index(day),
+                            })
+    return _finish(raw)
+
+
+def _finish(raw: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """One alert per run of unusual days, branches folded into the business's own alert, plain notes."""
+    runs: Dict[tuple, List[Dict[str, Any]]] = {}
+    for a in sorted(raw, key=lambda a: a["_order"]):
+        key = (a["table"], a["measure"], a["split"], a["value"], a["direction"])
+        run = runs.setdefault(key, [])
+        if run and a["_order"] == run[-1]["_order"] + 1:
+            run.append(a)
+        else:
+            run.clear()
+            run.append(a)  # only the latest run of each line is kept
+    alerts = []
+    for run in runs.values():
+        last = dict(run[-1])
+        last["days_in_a_row"] = len(run)
+        last["since"] = run[0]["date"]
+        alerts.append(last)
+    totals = {(a["table"], a["measure"], a["date"], a["direction"]): a for a in alerts if a["value"] is None}
+    out = []
+    for a in alerts:
+        total = totals.get((a["table"], a["measure"], a["date"], a["direction"]))
+        if a["value"] is not None and total is not None:
+            total.setdefault("parts", []).append({"split": a["split"], "value": a["value"], "change_pct": a["change_pct"]})
+            continue
+        out.append(a)
+    for a in out:
+        subject = f"{a['measure'].capitalize()} for {a['value']}" if a["value"] is not None else f"Total {a['measure']}"
+        word = "above" if a["direction"] == "spike" else "below"
+        note = (f"{subject} on {_day(a['date'])} came to {fmt_value(a['observed'], a['column'])}, "
+                f"{abs(round(a['change_pct']))}% {word} the usual for a {a['weekday']} ({fmt_value(a['usual'], a['column'])}).")
+        if a["days_in_a_row"] > 1:
+            note += f" That makes {a['days_in_a_row']} days in a row, since {_day(a['since'])}."
+        parts = sorted(a.get("parts") or [], key=lambda p: abs(p["change_pct"]), reverse=True)
+        if parts:
+            names = ", ".join(str(p["value"]) for p in parts[:3])
+            note += f" Mostly from {names}."
+        a["note"] = note
+        a["severity"] = "critical" if abs(a["robust_z"]) >= 6 else "warning"
+        a.pop("_order", None)
+        a.pop("column", None)
+    out.sort(key=lambda a: (a["date"], abs(a["robust_z"])), reverse=True)
+    return out[:MAX_ALERTS]
 
 
 def _sum_between(conn: sqlite3.Connection, table: str, date_col: str, col: str, start: str, end: str,

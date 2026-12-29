@@ -14,6 +14,7 @@ Definitions live in ``definitions.json`` beside the workspace's database.
 
 from __future__ import annotations
 
+import csv
 import io
 import json
 import re
@@ -24,6 +25,8 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 import pandas as pd
+
+from src.bi_agent import ngdata
 
 MAX_UPLOAD_BYTES = 20 * 1024 * 1024
 MAX_XLSX_UNPACKED_BYTES = 200 * 1024 * 1024
@@ -49,7 +52,9 @@ _RESERVED = {
 _IDENT_RE = re.compile(r"^[a-z][a-z0-9_]{0,59}$")
 _AVG_HINTS = ("price", "rate", "pct", "percent", "ratio", "age", "score", "avg", "average", "margin_pct")
 _ID_HINTS = re.compile(r"(^id$|_id$|^id_|_no$|_number$|^phone|^email|_code$)")
-_CURRENCY_RE = re.compile(r"[₦$£€,\s]|ngn|naira|usd", re.IGNORECASE)
+# A column that names the order a line belongs to. "How many sales" then counts orders, not lines,
+# because one receipt with three items is one sale.
+_ORDER_HINTS = re.compile(r"(order|invoice|receipt|transaction|txn|ticket|bill|ref)")
 
 
 class DatasetError(Exception):
@@ -104,56 +109,97 @@ def _check_xlsx_size(content: bytes) -> None:
         raise DatasetError("That workbook is too large once unpacked (limit 200 MB).", 413)
 
 
+def _read_rows(content: bytes, is_xlsx: bool) -> List[List[str]]:
+    """Every row of the CSV, or of the workbook's first sheet, as text."""
+    if is_xlsx:
+        raw = pd.read_excel(io.BytesIO(content), sheet_name=0, dtype=str, engine="openpyxl", header=None)
+        return [["" if pd.isna(v) else str(v) for v in row] for row in raw.itertuples(index=False)]
+    try:
+        text = content.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        text = content.decode("latin-1")
+    return [row for row in csv.reader(io.StringIO(text))]
+
+
 def parse_upload(content: bytes, content_type: str) -> pd.DataFrame:
-    """Read CSV or the first sheet of an .xlsx file into text columns."""
+    """Read CSV or the first sheet of an .xlsx file into text columns.
+
+    Bank, POS and store exports often have account details above the table; reading starts at the
+    row that holds the column names (``df.attrs["header_row"]`` is its 0-based line).
+    """
     if not content:
         raise DatasetError("The file is empty.", 422)
     if len(content) > MAX_UPLOAD_BYTES:
         raise DatasetError("Files can be up to 20 MB.", 413)
     kind = (content_type or "").split(";")[0].strip().lower()
     is_xlsx = kind in XLSX_TYPES and content[:2] == b"PK"
+    if not is_xlsx and kind not in CSV_TYPES:
+        raise DatasetError("Upload a .csv (text/csv) or .xlsx file.", 415)
     try:
         if is_xlsx:
             _check_xlsx_size(content)
-            df = pd.read_excel(io.BytesIO(content), sheet_name=0, dtype=str, engine="openpyxl")
-        elif kind in CSV_TYPES:
-            try:
-                text = content.decode("utf-8-sig")
-            except UnicodeDecodeError:
-                text = content.decode("latin-1")
-            df = pd.read_csv(io.StringIO(text), dtype=str, keep_default_na=False, na_values=[""])
-        else:
-            raise DatasetError("Upload a .csv (text/csv) or .xlsx file.", 415)
+        rows = _read_rows(content, is_xlsx)
     except DatasetError:
         raise
-    except Exception as exc:  # pandas raises many parser error types
+    except Exception as exc:  # pandas and csv raise many parser error types
         raise DatasetError(f"Could not read the file: {type(exc).__name__}.", 422)
-    df = df.dropna(how="all")
+    if len(rows) > MAX_ROWS + 50:
+        raise DatasetError(f"Files can have up to {MAX_ROWS:,} rows.", 413)
+    start = ngdata.find_header_row(rows)
+    header = [str(c).strip() for c in rows[start]] if rows else []
+    body = rows[start + 1:]
+    width = max([len(header)] + [len(r) for r in body]) if rows else 0
+    if width == 0:
+        raise DatasetError("The file has no rows.", 422)
+    header += [""] * (width - len(header))
+    body = [[str(c).strip() for c in r] + [""] * (width - len(r)) for r in body]
+    df = pd.DataFrame(body, columns=list(range(width)), dtype=object)
+    df = df.replace("", pd.NA).dropna(how="all")
+    # Columns with no name and no values (trailing commas) are dropped.
+    keep = [i for i in range(width) if header[i] or df[i].notna().any()]
+    df = df[keep]
+    header = [header[i] or f"column_{i + 1}" for i in keep]
     if df.empty or len(df.columns) == 0:
         raise DatasetError("The file has no rows.", 422)
     if len(df.columns) > MAX_COLUMNS:
         raise DatasetError(f"Files can have up to {MAX_COLUMNS} columns.", 422)
     if len(df) > MAX_ROWS:
         raise DatasetError(f"Files can have up to {MAX_ROWS:,} rows.", 413)
-    df.columns = _unique_columns(list(df.columns))
+    df.columns = _unique_columns(header)
+    df = df.reset_index(drop=True)
+    df.attrs["header_row"] = start
     return df
 
 
 def _to_number(series: pd.Series) -> pd.Series:
-    cleaned = series.astype(str).str.replace(_CURRENCY_RE, "", regex=True)
-    cleaned = cleaned.str.replace(r"^\((.*)\)$", r"-\1", regex=True)  # (1,200) means -1200
-    return pd.to_numeric(cleaned, errors="coerce")
+    """Naira amounts as numbers: 2,500, N2,500, ₦2,500.50, (4,000), 15k, 1.5m, 2,500.00 CR."""
+    return pd.to_numeric(series.map(lambda v: ngdata.amount(v) if isinstance(v, str) else v), errors="coerce")
 
 
 def _to_date(series: pd.Series) -> pd.Series:
-    # Day first: 03/04/2025 is 3 April in Nigeria.
-    return pd.to_datetime(series, errors="coerce", dayfirst=True, format="mixed")
+    """Dates read with one day/month order for the whole column (day first unless the column says
+    otherwise), as YYYY-MM-DD text."""
+    values = list(series)
+    dates, _, _ = ngdata.parse_dates(values)
+    return pd.Series([d.isoformat() if d else pd.NA for d in dates], index=series.index, dtype="string")
+
+
+def _looks_like_ids(present: pd.Series) -> bool:
+    """Phone numbers and codes with a leading zero are labels, not amounts."""
+    if present.map(lambda v: bool(ngdata.nigerian_mobile(v))).mean() >= 0.95:
+        return True
+    return bool(present.str.fullmatch(r"0\d+").mean() >= 0.5)
 
 
 def infer_types(df: pd.DataFrame) -> tuple[pd.DataFrame, Dict[str, str]]:
-    """Convert columns to number, date (YYYY-MM-DD text) or text. 95% of values must agree."""
+    """Convert columns to number, date (YYYY-MM-DD text) or text. 95% of values must agree.
+
+    Columns of Nigerian mobile numbers are kept as text in one form (+234...), so the same
+    customer written three ways is one value.
+    """
     out = pd.DataFrame(index=df.index)
     types: Dict[str, str] = {}
+    notes: List[str] = []
     for col in df.columns:
         s = df[col].astype("string").str.strip()
         present = s.dropna()
@@ -162,20 +208,30 @@ def infer_types(df: pd.DataFrame) -> tuple[pd.DataFrame, Dict[str, str]]:
             out[col] = s
             types[col] = "text"
             continue
+        if _looks_like_ids(present):
+            phones = s.map(lambda v: (ngdata.nigerian_mobile(v) or v) if isinstance(v, str) else v)
+            out[col] = phones.astype("string")
+            types[col] = "text"
+            continue
         nums = _to_number(present)
         if nums.notna().mean() >= 0.95:
             out[col] = _to_number(s)
             types[col] = "number"
             continue
-        looks_like_date = present.str.contains(r"\d{1,4}[-/.]\d{1,2}[-/.]\d{1,4}|[A-Za-z]{3,9}\s+\d{4}", regex=True).mean() >= 0.95
-        if looks_like_date:
-            dates = _to_date(present)
-            if dates.notna().mean() >= 0.95:
-                out[col] = _to_date(s).dt.strftime("%Y-%m-%d")
-                types[col] = "date"
-                continue
+        dates = _to_date(present)
+        if dates.notna().mean() >= 0.95:
+            out[col] = _to_date(s)
+            types[col] = "date"
+            order, sure = ngdata.date_order(list(present))
+            if not sure:
+                notes.append(f"Dates in {col} were read day first (03/04 is 3 April). If they are month first, "
+                             "save the file with dates written like 2026-04-03 and upload it again.")
+            elif order == "mdy":
+                notes.append(f"Dates in {col} are written month first (like 12/29/2026), so they were read that way.")
+            continue
         out[col] = s
         types[col] = "text"
+    out.attrs["notes"] = notes
     return out, types
 
 
@@ -274,10 +330,13 @@ def draft_table_definition(db_path: Path, table: str, types: Dict[str, str]) -> 
     measures: Dict[str, Any] = {}
     dimensions: Dict[str, Any] = {}
     date_column: Optional[str] = None
+    order_column: Optional[str] = None
     latest: Optional[str] = None
     with sqlite3.connect(f"file:{db_path.as_posix()}?mode=ro", uri=True) as conn:
         total = conn.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0]
         for col, kind in types.items():
+            if order_column is None and kind != "date" and _ORDER_HINTS.search(col) and (_ID_HINTS.search(col) or kind == "text"):
+                order_column = col
             distinct = conn.execute(f"SELECT COUNT(DISTINCT {col}) FROM {table}").fetchone()[0]
             if kind == "date":
                 if date_column is None:
@@ -302,6 +361,7 @@ def draft_table_definition(db_path: Path, table: str, types: Dict[str, str]) -> 
     return {
         "rows": int(total),
         "date_column": date_column,
+        "order_column": order_column,
         "latest_date": latest,
         "measures": measures,
         "dimensions": dimensions,
@@ -390,9 +450,13 @@ def validate_definitions(db_path: Path, proposed: Dict[str, Any]) -> Dict[str, A
         date_col = t.get("date_column")
         if date_col is not None and date_col not in cols:
             raise DatasetError(f"{table}: date column {date_col!r} doesn't exist.", 422)
+        order_col = t.get("order_column")
+        if order_col is not None and order_col not in cols:
+            raise DatasetError(f"{table}: order column {order_col!r} doesn't exist.", 422)
         entry: Dict[str, Any] = {
             "rows": t.get("rows"),
             "date_column": date_col,
+            "order_column": order_col,
             "latest_date": None,
             "measures": {},
             "dimensions": {},

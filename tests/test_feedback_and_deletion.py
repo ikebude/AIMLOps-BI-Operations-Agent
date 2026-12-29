@@ -61,10 +61,10 @@ def test_deleting_an_account_removes_its_data(client: TestClient, tmp_path: Path
     folder = workspace_data_dir(ws)
     assert (folder / "retail_ops.db").exists()
 
-    assert client.request("DELETE", "/v1/me", json={"password": "not my password"}, headers=ada).status_code == 403
+    assert client.post("/v1/me/delete", json={"password": "not my password", "confirm": "DELETE"}, headers=ada).status_code == 403
     assert folder.exists(), "a wrong password deletes nothing"
 
-    r = client.request("DELETE", "/v1/me", json={"password": PASSWORD}, headers=ada)
+    r = client.post("/v1/me/delete", json={"password": PASSWORD, "confirm": "DELETE"}, headers=ada)
     assert r.status_code == 200 and r.json()["workspaces_deleted"] == 1
     assert not folder.exists()
     assert client.get("/v1/me", headers=ada).status_code == 401
@@ -78,10 +78,10 @@ def test_a_shared_workspace_is_not_deleted_under_other_people(client: TestClient
     ada, ws = _signup(client, "ada@b.co")
     bola, _ = _signup(client, "bola@b.co")
     client.post(f"/v1/workspaces/{ws}/members", json={"email": "bola@b.co", "role": "analyst"}, headers=ada)
-    r = client.request("DELETE", "/v1/me", json={"password": PASSWORD}, headers=ada)
-    assert r.status_code == 409 and "only owner" in r.json()["detail"]
+    r = client.post("/v1/me/delete", json={"password": PASSWORD, "confirm": "DELETE"}, headers=ada)
+    assert r.status_code == 409 and "Shop" in r.json()["detail"]
     client.post(f"/v1/workspaces/{ws}/members", json={"email": "bola@b.co", "role": "owner"}, headers=ada)
-    assert client.request("DELETE", "/v1/me", json={"password": PASSWORD}, headers=ada).status_code == 200
+    assert client.post("/v1/me/delete", json={"password": PASSWORD, "confirm": "DELETE"}, headers=ada).status_code == 200
     assert ws in [w["id"] for w in client.get("/v1/me", headers=bola).json()["workspaces"]]
 
 

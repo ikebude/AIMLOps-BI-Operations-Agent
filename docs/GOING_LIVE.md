@@ -39,42 +39,39 @@ volume.
 | `BI_AGENT_ALLOW_SIGNUP` | `0` while you only want invited pilots. |
 | `BI_AGENT_SMTP_*` | Without them, password resets and invitations never arrive. |
 | `BI_AGENT_PAYSTACK_SECRET_KEY` | Test key first; live key only after a full test payment. |
+| `BI_AGENT_PAYSTACK_WEBHOOK_SECRET` | The webhook signing secret (`whsec_...`). Make one payment with the test keys and check the Plan and billing page shows it as paid before you take live payments. |
 | `BI_AGENT_BILLING_ENFORCE` | `1` when you start charging. |
 | `BI_AGENT_PROVIDER`, `ANTHROPIC_API_KEY` | Only if you want an AI model to answer what the built-in compiler can't. Questions and column names are then sent to that service, so say so in your privacy policy. |
+| `BI_AGENT_ENV` | `production` hides the developer API pages (`/docs`). |
+| `BI_AGENT_LEGAL_*`, `BI_AGENT_SUPPORT_EMAIL`, `BI_AGENT_DATA_LOCATION` | Fill in the Terms, Privacy and Refunds pages (`/legal/terms` and so on) and `/.well-known/security.txt`. Paystack's go-live review looks for these pages. They say "Draft" until `BI_AGENT_LEGAL_REVIEWED=1`, which you set after a lawyer has read them. The refund window (`BI_AGENT_REFUND_DAYS`, 7 by default) is your decision. |
 
 Keep `deploy/.env` readable only by you (`chmod 600 deploy/.env`). It is in `.gitignore`.
 
-## 4. Backups
+## 4. Backups, reminders and weekly emails
 
-Each run makes one archive of accounts and every workspace, safely while the app runs, and keeps
-the newest 14:
+The `jobs` container does the regular work by itself, with no crontab:
+
+- every 5 minutes it sends waiting emails, and reminds owners 7, 3 and 1 days before a paid plan
+  ends (plans are paid ahead and don't renew by themselves), and once when it has stopped;
+- every night at 02:00 Lagos time it backs up accounts and every workspace, keeps the newest 14,
+  then opens the new archive and checks each database in it is whole (`PRAGMA integrity_check`);
+- every Monday at 07:00 it sends the weekly summary to owners who want it.
+
+Check it is running with `docker compose -f deploy/docker-compose.yml logs jobs`. A backup by hand:
 
 ```bash
 docker compose -f deploy/docker-compose.yml exec app python -m src.bi_agent.backup
 ```
 
-Run it every night from the server's crontab, then copy the newest archive somewhere else (another
-server, or object storage), because a backup on the same disk is lost with the disk:
-
-```
-15 2 * * * cd /path/to/AIMLOps-BI-Operations-Agent && docker compose -f deploy/docker-compose.yml exec -T app python -m src.bi_agent.backup
-```
+Copy the newest archive somewhere else every day (another server, or object storage), because a
+backup on the same disk is lost with the disk. The archives are in `backups/` inside the `app-data`
+volume.
 
 To restore: stop the app, unpack an archive, and copy `control.db` and the `workspaces` folder
 into the `app-data` volume (`/var/lib/bi-agent`), then start the app again. Practise this once
 before you need it.
 
-## 5. Weekly summary emails
-
-Owners of workspaces with confirmed column meanings can get a weekly summary: the last 7 days
-against the 7 before, the biggest movers, and unusual days. Each person can turn it off on "Your
-account". Send it every Monday morning from the server's crontab (needs the SMTP settings):
-
-```
-0 7 * * 1 cd /path/to/AIMLOps-BI-Operations-Agent && docker compose -f deploy/docker-compose.yml exec -T app python -m src.bi_agent.own_monitor send-digests
-```
-
-## 6. Updates
+## 5. Updates
 
 ```bash
 git pull
@@ -83,13 +80,13 @@ docker compose -f deploy/docker-compose.yml --env-file deploy/.env up -d --build
 
 New database columns and tables are added automatically on start. Take a backup first.
 
-## 7. Keep an eye on it
+## 6. Keep an eye on it
 
 - `https://<your domain>/health` answers `{"status": "ok", ...}`. Point a free uptime checker at it.
 - `docker compose -f deploy/docker-compose.yml logs -f app` shows the server log.
 - The Admin page shows workspaces, people, plans, emails and recent activity.
 
-## 8. Before charging money
+## 7. Before charging money
 
 - Terms of service, a privacy policy and a refund policy on your website.
 - Real prices in `deploy/.env`.

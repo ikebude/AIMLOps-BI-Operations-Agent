@@ -163,3 +163,12 @@ def test_fastapi_endpoints(monkeypatch: pytest.MonkeyPatch) -> None:
     dig_resp = client.get("/v1/digest/weekly")
     assert dig_resp.status_code == 200
     assert "Weekly Executive Operations Digest" in dig_resp.json()["markdown"]
+
+
+def test_a_year_outside_the_demo_data_is_not_answered_for_all_time(seeded_db: RetailDatabase) -> None:
+    """Asking about 2026 on 2024-2025 demo data used to drop the year and total everything."""
+    engine = BIOperationsEngine(db=seeded_db)
+    res = engine.ask("What was the total revenue in 2026?")
+    assert res["sql"] and "2026" in res["sql"]
+    values = [v for row in res["rows"] for v in row.values() if isinstance(v, (int, float))]
+    assert not any(values)

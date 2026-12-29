@@ -97,6 +97,9 @@ _ROW_WORDS = {
     "receipts", "receipt", "invoices", "invoice", "purchases", "purchase", "deals", "deal", "times",
 }
 
+# Said of the lines in the file, even when several of them belong to one receipt.
+_LINE_WORDS = {"records", "record", "rows", "row", "entries", "entry"}
+
 _MONTHS: Dict[str, int] = {name: int(num) for name, num in MONTH_MAP.items()}
 _MONTHS.update({name[:3]: int(num) for name, num in MONTH_MAP.items()})
 _MONTHS["sept"] = 9
@@ -587,6 +590,13 @@ class GenericSemanticCompiler:
                     continue
                 if agg not in AGG_SQL:
                     return Reading()
+                if wants_average and agg == "sum" and t.get("order_column") and re.search(
+                        rf"\b(?:average|avg|mean|typical|per|each)\s+(?:{_ENTRY})\b", q):
+                    # The average sale is a whole receipt, not one line of it.
+                    values.append((f"SUM({m_entry['column']}) * 1.0 / COUNT(DISTINCT {t['order_column']})", f"avg_{m_key}_per_order"))
+                    labels.append(("avg", f"{plain_label(m_entry, m_key)} for each order or receipt"))
+                    used.take(*spans)
+                    continue
                 if wants_average:
                     agg = "avg"
                 elif extreme and not groups and not time_grain:
@@ -624,10 +634,16 @@ class GenericSemanticCompiler:
             used.take(count_word.span())
             # The noun counted must be the entries themselves: "how many orders", not "how many drivers".
             counts_entries = False
+            lines = False
             for m in re.finditer(r"[a-z]+", q):
                 if m.group(0) in _ROW_WORDS:
                     used.take(m.span())
                     counts_entries = True
+                    lines = lines or m.group(0) in _LINE_WORDS
+            if t.get("order_column") and not row_label and not lines:
+                # One receipt with three items on it is one sale.
+                values = [(f"COUNT(DISTINCT {t['order_column']})", "order_count")]
+                value_words = "Number of orders or receipts, each counted once"
             if measures:
                 # "How many sales": the amount named is what is being counted, and only that.
                 nouns = [s for s in measures[0][3] if q[s[0]: s[1]] in _VERBS or not re.search(r"\w", q[count_word.end(): s[0]])]

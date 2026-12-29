@@ -22,6 +22,6 @@ api:
 	uvicorn src.bi_agent.api:app --host $(HOST) --port $(PORT) --reload
 
 app:
-	streamlit run app.py --server.address $(HOST)
+	streamlit run legacy/streamlit_app.py --server.address $(HOST)
 
 demo: evaluate app
