@@ -90,6 +90,8 @@ _FILLER = set(
 )
 # "Who are our top customers" names a category; on its own "who" asks for something we don't have.
 _FILLER_WITH_GROUP = {"who", "where", "when", "time", "times"}
+# Little words that join two unknown pieces into one phrase: "will IT rain tomorrow".
+_PRONOUN_GAP = re.compile(r"\s+(?:it|this|that|there|we|i|you|they|he|she|is|are|be)\s+", re.IGNORECASE)
 _ROW_WORDS = {
     "sales", "sale", "transactions", "transaction", "orders", "order", "records", "record", "rows", "row", "entries", "entry",
     "receipts", "receipt", "invoices", "invoice", "purchases", "purchase", "deals", "deal", "times",
@@ -886,6 +888,14 @@ class GenericSemanticCompiler:
         spans = rest.left_over(_FILLER | filler) or spans
         # "Who" is only worth naming when it is the only thing in the way.
         spans = [s for s in spans if used.text[s[0]: s[1]] not in _FILLER_WITH_GROUP] or spans
+        # "Will it rain tomorrow" is one thing it doesn't know, not "Will" and "rain tomorrow".
+        whole: List[Tuple[int, int]] = []
+        for s, e in spans:
+            if whole and _PRONOUN_GAP.fullmatch(used.text[whole[-1][1]: s]):
+                whole[-1] = (whole[-1][0], e)
+            else:
+                whole.append((s, e))
+        spans = whole
         known: Dict[str, str] = {}
         for t in self.tables.values():
             for kind in ("measures", "dimensions"):

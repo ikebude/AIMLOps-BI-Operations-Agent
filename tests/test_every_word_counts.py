@@ -245,6 +245,11 @@ def test_more_everyday_wordings(engine: BIOperationsEngine, question: str, rows:
     assert answer(engine, question) == rows
 
 
+def test_an_unknown_question_is_named_whole(engine: BIOperationsEngine) -> None:
+    said = engine.ask("Will it rain tomorrow?")["summary_text"]
+    assert said.startswith('I don\'t know what "Will it rain tomorrow" means in your data')
+
+
 @pytest.mark.parametrize(
     "question,word",
     [
