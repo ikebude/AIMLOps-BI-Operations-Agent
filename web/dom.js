@@ -61,6 +61,38 @@ export function fmt(value) {
   return String(value);
 }
 
+// Column names from the server (total_sales_naira) as a person would say them.
+export function plainName(col) {
+  const naira = /(^|_)(ngn|naira)$/.test(col);
+  let name = col.replace(/_(ngn|naira|usd)$/, "").replace(/^avg_/, "average_").replace(/^min_/, "smallest_").replace(/^max_/, "largest_");
+  name = { row_count: "entries", share_pct: "share", week_starting: "week starting" }[name] || name.replace(/_pct$/, "_%");
+  name = name.replaceAll("_", " ");
+  return `${name[0].toUpperCase()}${name.slice(1)}${naira ? " (₦)" : ""}`;
+}
+
+const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+export function plainValue(col, value) {
+  const text = String(value ?? "");
+  const m = text.match(/^(\d{4})-(\d{2})(?:-(\d{2}))?$/);
+  if (m && MONTHS[m[2] - 1]) return m[3] ? `${Number(m[3])} ${MONTHS[m[2] - 1]} ${m[1]}` : `${MONTHS[m[2] - 1]} ${m[1]}`;
+  if (typeof value === "number" && /(_pct|_rate)$/.test(col)) return `${fmt(value)}%`;
+  return typeof value === "number" && /^(sale_)?year$/.test(col) ? text : fmt(value);
+}
+
+// "₦6,715,700" for a naira column, "179" for anything else. Labels lose their "ngn".
+export const isNaira = (col) => /(^|_)(ngn|naira)$/.test(col || "");
+export const amount = (col, value) => `${value < 0 ? "−" : ""}${isNaira(col) ? "₦" : ""}${fmt(Math.abs(value))}`;
+export const plainLabel = (label) => {
+  const text = String(label || "").replace(/\s*\(?(naira|ngn|usd)\)?$/i, "").replace(/^qty$/i, "quantity");
+  return `${text[0]?.toUpperCase() || ""}${text.slice(1)}`;
+};
+
+// Adds what is there and skips what isn't, so an empty part never prints the word "null".
+export function add(el, ...children) {
+  append(el, children);
+  return el;
+}
+
 export function when(epochSeconds) {
   if (!epochSeconds) return "";
   return new Date(epochSeconds * 1000).toLocaleString("en-GB", {

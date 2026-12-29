@@ -51,7 +51,7 @@ def test_a_sharp_drop_at_one_branch_is_flagged(tmp_path: Path) -> None:
     assert len(alerts) == 1
     a = alerts[0]
     assert (a["date"], a["value"], a["direction"]) == ("2025-06-28", "Lekki", "drop")
-    assert a["note"].startswith("Sales for Lekki on 2025-06-28 came to ₦20,000, 80% below the usual")
+    assert a["note"].startswith("Sales for Lekki on 28 Jun came to ₦20,000, 80% below the usual")
 
 
 def test_ordinary_days_raise_nothing(tmp_path: Path) -> None:

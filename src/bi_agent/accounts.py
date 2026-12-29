@@ -137,6 +137,17 @@ CREATE TABLE IF NOT EXISTS payments (
     created_at REAL NOT NULL,
     paid_at REAL
 );
+CREATE TABLE IF NOT EXISTS feedback (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    at REAL NOT NULL,
+    user_id INTEGER REFERENCES users(id) ON DELETE CASCADE,
+    workspace_id TEXT REFERENCES workspaces(id) ON DELETE CASCADE,
+    kind TEXT NOT NULL,
+    message TEXT NOT NULL,
+    page TEXT,
+    question TEXT,
+    done_at REAL
+);
 CREATE INDEX IF NOT EXISTS idx_payments_ws ON payments(workspace_id, created_at);
 CREATE INDEX IF NOT EXISTS idx_tokens_purpose ON one_time_tokens(purpose, workspace_id);
 CREATE INDEX IF NOT EXISTS idx_outbox_pending ON outbox(sent_at);
@@ -144,6 +155,10 @@ CREATE INDEX IF NOT EXISTS idx_sessions_user ON sessions(user_id);
 CREATE INDEX IF NOT EXISTS idx_memberships_ws ON memberships(workspace_id);
 CREATE INDEX IF NOT EXISTS idx_audit_ws ON audit_log(workspace_id, at);
 """
+
+
+# "Right" and "wrong" are one-tap marks under an answer; the rest come from the feedback page.
+FEEDBACK_KINDS = ("broken", "confusing", "idea", "other", "right", "wrong")
 
 
 class AccountError(Exception):
@@ -326,6 +341,39 @@ class ControlPlane:
         sql += " ORDER BY id DESC LIMIT ?"
         with self._conn() as conn:
             return [dict(r) for r in conn.execute(sql, params + (int(limit),))]
+
+    # ---- feedback ------------------------------------------------------------------------
+    def add_feedback(
+        self, user: User, workspace_id: Optional[str], kind: str, message: str, page: str = "", question: str = ""
+    ) -> None:
+        if kind not in FEEDBACK_KINDS:
+            raise AccountError(f"Kind must be one of: {', '.join(FEEDBACK_KINDS)}.", 422)
+        message = message.strip()[:4000]
+        if not message and kind not in ("right", "wrong"):
+            raise AccountError("Write a few words first.", 422)
+        with self._conn() as conn:
+            conn.execute(
+                "INSERT INTO feedback (at, user_id, workspace_id, kind, message, page, question) VALUES (?,?,?,?,?,?,?)",
+                (time.time(), user.id, workspace_id, kind, message, page.strip()[:80], question.strip()[:2000]),
+            )
+
+    def list_feedback(self, limit: int = 200) -> List[Dict[str, Any]]:
+        with self._conn() as conn:
+            rows = conn.execute(
+                "SELECT f.id, f.at, f.kind, f.message, f.page, f.question, f.done_at, u.email, w.name AS workspace "
+                "FROM feedback f LEFT JOIN users u ON u.id = f.user_id LEFT JOIN workspaces w ON w.id = f.workspace_id "
+                "ORDER BY f.done_at IS NOT NULL, f.id DESC LIMIT ?",
+                (int(limit),),
+            )
+            return [dict(r) for r in rows]
+
+    def close_feedback(self, actor: User, feedback_id: int, done: bool) -> None:
+        with self._conn() as conn:
+            cur = conn.execute(
+                "UPDATE feedback SET done_at = ? WHERE id = ?", (time.time() if done else None, int(feedback_id))
+            )
+            if cur.rowcount == 0:
+                raise AccountError("That feedback is not here any more.", 404)
 
     # ---- users and sessions --------------------------------------------------------------
     def signup(self, email: str, password: str, workspace_name: str) -> tuple[User, Workspace]:
@@ -595,6 +643,43 @@ class ControlPlane:
             user_row = conn.execute("SELECT email, is_admin FROM users WHERE id = ?", (user_id,)).fetchone()
         self.throttle.reset(user_row["email"])
         return User(id=user_id, email=user_row["email"], is_admin=bool(user_row["is_admin"]), email_verified=True)
+
+    def delete_account(self, user: User, password: str) -> List[str]:
+        """Remove a person for good, with every workspace only they use. Returns those workspaces.
+
+        A workspace other people still use is never deleted under them: if this person is its
+        only owner, they are asked to make someone else an owner first.
+        """
+        with self._conn() as conn:
+            row = conn.execute("SELECT password_hash FROM users WHERE id = ?", (user.id,)).fetchone()
+        if row is None or not verify_password(password or "", row["password_hash"]):
+            raise AccountError("That password is wrong, so nothing was deleted.", 403)
+        with self._conn() as conn:
+            alone: List[str] = []
+            for m in conn.execute(
+                "SELECT m.workspace_id AS id, w.name, m.role, "
+                "(SELECT COUNT(*) FROM memberships o WHERE o.workspace_id = m.workspace_id AND o.user_id != m.user_id) AS others, "
+                "(SELECT COUNT(*) FROM memberships o WHERE o.workspace_id = m.workspace_id AND o.user_id != m.user_id "
+                " AND o.role = 'owner') AS other_owners "
+                "FROM memberships m JOIN workspaces w ON w.id = m.workspace_id WHERE m.user_id = ?",
+                (user.id,),
+            ).fetchall():
+                if m["others"] == 0:
+                    alone.append(m["id"])
+                elif m["role"] == "owner" and m["other_owners"] == 0:
+                    raise AccountError(
+                        f"Other people use {m['name']} and you are its only owner. "
+                        "Make one of them an owner on the Team page, or remove them, then try again.", 409)
+            for workspace_id in alone:
+                conn.execute("DELETE FROM workspaces WHERE id = ?", (workspace_id,))
+            conn.execute("DELETE FROM outbox WHERE to_email = ?", (user.email,))
+            conn.execute("DELETE FROM one_time_tokens WHERE email = ?", (user.email,))
+            # Other workspaces' activity keeps the fact of an invitation, not the address.
+            conn.execute("UPDATE audit_log SET detail = REPLACE(detail, ?, 'a deleted account') WHERE detail LIKE ?",
+                         (user.email, f"%{user.email}%"))
+            conn.execute("DELETE FROM users WHERE id = ?", (user.id,))
+            self._audit(conn, "user.delete", detail=f"user {user.id}")
+        return alone
 
     def change_password(self, user: User, current: str, new_password: str, keep_session: str) -> None:
         _check_password(new_password)

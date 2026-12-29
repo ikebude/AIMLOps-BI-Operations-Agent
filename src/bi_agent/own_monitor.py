@@ -19,6 +19,7 @@ Run ``python -m src.bi_agent.own_monitor send-digests`` weekly to email each wor
 
 from __future__ import annotations
 
+import re
 import sqlite3
 import statistics
 import sys
@@ -56,7 +57,16 @@ def fmt_value(value: float, column: str) -> str:
 
 
 def _label(entry: Dict[str, Any], key: str) -> str:
-    return str(entry.get("label") or key.replace("_", " "))
+    """The name a person would use: "amount ngn" is an amount, and the ₦ already says naira."""
+    label = str(entry.get("label") or key.replace("_", " "))
+    plain = re.sub(r"\s*\(?(naira|ngn|usd)\)?$", "", label, flags=re.I) or label
+    return "quantity" if plain.lower() == "qty" else plain
+
+
+def _day(iso: str) -> str:
+    """2026-12-28 as "28 Dec"."""
+    d = date.fromisoformat(iso[:10])
+    return f"{d.day} {d:%b}"
 
 
 def _tables(defs: Dict[str, Any]) -> List[Tuple[str, Dict[str, Any]]]:
@@ -147,7 +157,7 @@ def detect(defs: Dict[str, Any], db_file: Path) -> List[Dict[str, Any]]:
                                     "direction": direction,
                                     "severity": "critical" if abs(z) >= 6 else "warning",
                                     "note": (
-                                        f"{subject} on {day} came to {fmt_value(obs, m['column'])}, "
+                                        f"{subject} on {_day(day)} came to {fmt_value(obs, m['column'])}, "
                                         f"{abs(round(100 * change))}% {word} the usual {fmt_value(med, m['column'])}."
                                     ),
                                 }
@@ -209,7 +219,7 @@ def weekly_digest(defs: Dict[str, Any], db_file: Path, workspace_name: str = "")
                                            "change_pct": _pct(a.get(value, 0.0), b.get(value, 0.0))})
                 movers.sort(key=lambda x: abs(x["change"]), reverse=True)
                 label = _label(m, m_key)
-                measures_out.append({"measure": label, "this_week": round(now, 2), "last_week": round(before, 2),
+                measures_out.append({"measure": label, "column": m["column"], "this_week": round(now, 2), "last_week": round(before, 2),
                                      "change_pct": change, "top_movers": movers[:6]})
                 if change is None:
                     lines.append(f"{label.capitalize()}: {fmt_value(now, m['column'])} this week.")

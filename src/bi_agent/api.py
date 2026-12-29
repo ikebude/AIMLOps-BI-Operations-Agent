@@ -30,7 +30,7 @@ from src.bi_agent.engine import BIOperationsEngine
 from src.bi_agent.monitor import KPIAnomalyMonitor
 from src.bi_agent.seed import RetailDatabase, seed_all
 from src.bi_agent.sql_guard import MAX_SQL_CHARS
-from src.bi_agent.workspaces import get_control_plane, get_runtime, workspace_data_dir
+from src.bi_agent.workspaces import get_control_plane, get_runtime, remove_workspace_data, workspace_data_dir
 
 app = FastAPI(
     title="BI Operations Agent API",
@@ -467,6 +467,40 @@ def change_password(
     return {"detail": "Your password is changed. You were signed out on other devices."}
 
 
+class AccountDelete(BaseModel):
+    password: str = Field(..., max_length=256)
+
+
+@app.delete("/v1/me")
+def delete_me(payload: AccountDelete, request: Request, user: User = Depends(require_user)) -> Dict[str, Any]:
+    """Delete the signed-in person, and the data of every workspace only they use."""
+    ratelimit.enforce(ratelimit.AUTH_LIMIT, ratelimit.client_ip(request))
+    removed = get_control_plane().delete_account(user, payload.password)
+    for workspace_id in removed:
+        get_runtime().invalidate(workspace_id)
+        remove_workspace_data(workspace_id)
+    return {"detail": "Your account and its data are deleted.", "workspaces_deleted": len(removed)}
+
+
+class FeedbackIn(BaseModel):
+    kind: str = Field(..., max_length=20)
+    message: str = Field("", max_length=4000)
+    page: str = Field("", max_length=80)
+    question: str = Field("", max_length=2000)
+    workspace_id: Optional[str] = Field(None, max_length=40)
+
+
+@app.post("/v1/feedback", status_code=201)
+def send_feedback(payload: FeedbackIn, user: User = Depends(require_user)) -> Dict[str, Any]:
+    ratelimit.enforce(ratelimit.FEEDBACK_LIMIT, str(user.id))
+    if payload.workspace_id:
+        _member_role(user, payload.workspace_id)
+    get_control_plane().add_feedback(
+        user, payload.workspace_id, payload.kind, payload.message, payload.page, payload.question
+    )
+    return {"detail": "Thank you. Your message has been saved and will be read."}
+
+
 @app.post("/v1/invites/accept")
 def accept_invite(payload: InviteAccept, request: Request) -> Dict[str, Any]:
     ratelimit.enforce(ratelimit.AUTH_LIMIT, ratelimit.client_ip(request))
@@ -611,6 +645,21 @@ def admin_suspend(workspace_id: str, payload: SuspendRequest, admin: User = Depe
 def admin_outbox(_: User = Depends(require_admin)) -> Dict[str, Any]:
     """Who was emailed and whether it went out. Bodies are never shown: they hold one-time links."""
     return {"smtp_configured": mail.smtp_configured(), "emails": mail.outbox_status(get_control_plane())}
+
+
+class FeedbackDone(BaseModel):
+    done: bool
+
+
+@app.get("/v1/admin/feedback")
+def admin_feedback(_: User = Depends(require_admin)) -> Dict[str, Any]:
+    return {"feedback": get_control_plane().list_feedback()}
+
+
+@app.post("/v1/admin/feedback/{feedback_id}")
+def admin_close_feedback(feedback_id: int, payload: FeedbackDone, admin: User = Depends(require_admin)) -> Dict[str, Any]:
+    get_control_plane().close_feedback(admin, feedback_id, payload.done)
+    return {"id": feedback_id, "done": payload.done}
 
 
 @app.get("/v1/admin/audit")

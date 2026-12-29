@@ -1012,8 +1012,14 @@ class BIOperationsEngine:
                 return f"{word} {called(row)}"
 
             return f"Highest {place(high)} ({value(high, main)}), lowest {place(low)} ({value(low, main)})."
-        then = [f"{called(r)} ({value(r, main)})" for r in rows[1:3]]
-        return f"{called(first)} is {'highest' if falling else 'lowest'} at {value(first, main)}, then {' and '.join(then)}."
+        share = "share_pct" in first and main != "share_pct"
+
+        def size(row: Dict[str, Any]) -> str:
+            return f"{value(row, main)}, {row['share_pct']:g}%" if share else value(row, main)
+
+        then = [f"{called(r)} ({size(r)})" for r in rows[1:3]]
+        at = f"{value(first, main)} ({first['share_pct']:g}% of the total)" if share else value(first, main)
+        return f"{called(first)} is {'highest' if falling else 'lowest'} at {at}, then {' and '.join(then)}."
 
     def ask(self, question: str) -> Dict[str, Any]:
         """Translate a natural language question into SQL, validate via SQLGuard, execute, and summarize."""

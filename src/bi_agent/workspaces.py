@@ -7,6 +7,7 @@ the synthetic Nigerian retail database, so the product works the moment someone 
 from __future__ import annotations
 
 import os
+import shutil
 import sqlite3
 import threading
 from collections import OrderedDict
@@ -54,6 +55,11 @@ def provision_workspace_data(workspace_id: str) -> None:
     finally:
         dst_conn.close()
         src_conn.close()
+
+
+def remove_workspace_data(workspace_id: str) -> None:
+    """Delete a workspace's database and definitions from disk."""
+    shutil.rmtree(workspace_data_dir(workspace_id), ignore_errors=True)
 
 
 class WorkspaceRuntime:

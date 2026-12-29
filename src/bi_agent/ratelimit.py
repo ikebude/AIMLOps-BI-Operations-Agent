@@ -62,6 +62,7 @@ def _int_env(name: str, default: int) -> int:
 AUTH_LIMIT = SlidingWindowLimiter(_int_env("BI_AGENT_AUTH_PER_MINUTE", 10), 60)
 ASK_IP_LIMIT = SlidingWindowLimiter(_int_env("BI_AGENT_ASK_PER_MINUTE_PER_IP", 120), 60)
 ASK_WORKSPACE_LIMIT = SlidingWindowLimiter(_int_env("BI_AGENT_ASK_PER_MINUTE_PER_WORKSPACE", 60), 60)
+FEEDBACK_LIMIT = SlidingWindowLimiter(_int_env("BI_AGENT_FEEDBACK_PER_HOUR", 60), 3600)
 UPLOAD_LIMIT = SlidingWindowLimiter(_int_env("BI_AGENT_UPLOADS_PER_HOUR", 60), 3600)
 
 
@@ -86,5 +87,5 @@ def enforce(limiter: SlidingWindowLimiter, key: str) -> None:
 
 
 def reset_all() -> None:
-    for limiter in (AUTH_LIMIT, ASK_IP_LIMIT, ASK_WORKSPACE_LIMIT, UPLOAD_LIMIT):
+    for limiter in (AUTH_LIMIT, ASK_IP_LIMIT, ASK_WORKSPACE_LIMIT, UPLOAD_LIMIT, FEEDBACK_LIMIT):
         limiter.reset()

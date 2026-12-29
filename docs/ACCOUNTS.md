@@ -31,6 +31,7 @@ A workspace always keeps at least one owner.
 | `POST /v1/auth/login` `{email, password}` | Returns a session token and the person's workspaces |
 | `POST /v1/auth/logout` | Ends the session |
 | `GET /v1/me` | The signed-in person and their workspaces |
+| `DELETE /v1/me` `{password}` | Deletes the person and every workspace only they use, with its data. Refused while other people use a workspace they alone own |
 
 Send the token as `Authorization: Bearer <token>`. Passwords are 10 to 256 characters and
 are stored with scrypt. Five wrong passwords for one email in 15 minutes block sign-in for
@@ -71,3 +72,10 @@ People whose email is in `BI_AGENT_ADMIN_EMAILS` can call `GET /v1/admin/workspa
 - Email invitations, password reset and email verification (need an email service).
 - A web interface for all of this (stage 5); the Streamlit page still uses the demo data.
 - Shared rate limiting across several API processes (stage 6).
+
+## Feedback from testers
+
+Every answer has "Is this right?" with Yes and No, and the menu has a "Tell us what's wrong" page.
+Both go to `POST /v1/feedback`. A platform admin reads them on the Admin page, newest first, and
+marks each one done (`GET /v1/admin/feedback`, `POST /v1/admin/feedback/{id}`). An answer marked
+wrong keeps the question that was asked, so it can be repeated and fixed.
