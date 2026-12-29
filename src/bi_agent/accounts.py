@@ -292,6 +292,8 @@ class ControlPlane:
         self._provision = provision_workspace
         self.throttle = LoginThrottle()
         with self._conn() as conn:
+            # The app and the jobs container share this file; WAL lets one read while the other writes.
+            conn.execute("PRAGMA journal_mode=WAL")
             conn.executescript(SCHEMA)
             # Added in stage 7; older control.db files get the column on first start.
             columns = {r["name"] for r in conn.execute("PRAGMA table_info(users)")}

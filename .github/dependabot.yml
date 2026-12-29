@@ -3,12 +3,19 @@ updates:
   - package-ecosystem: "pip"
     directory: "/"
     schedule:
-      interval: "weekly"
-    open-pull-requests-limit: 5
+      interval: "monthly"
+    open-pull-requests-limit: 3
+    # One pull request a month for small updates instead of one per package.
+    groups:
+      minor-and-patch:
+        update-types: ["minor", "patch"]
     ignore:
       # sqlglot backs the SQL guard; upgrade it by hand with the red-team tests.
       - dependency-name: "sqlglot"
   - package-ecosystem: "github-actions"
     directory: "/"
     schedule:
-      interval: "weekly"
+      interval: "monthly"
+    groups:
+      actions:
+        patterns: ["*"]

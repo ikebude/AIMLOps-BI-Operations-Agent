@@ -388,6 +388,12 @@ async function weekPage(main, ws) {
       m.top_movers.length ? h("ul", {}, m.top_movers.slice(0, 3).map((mv) =>
         h("li", { class: "small" }, `${mv.value} (${mv.split}): ${mv.change >= 0 ? "+" : "−"}${fmt(Math.abs(mv.change))}`))) : null))));
   }
+  if (digest.text) {
+    // Many owners share figures on WhatsApp; this opens it with the summary filled in, nothing is sent until they press send.
+    main.append(h("div", { class: "row mb-12" },
+      h("a", { class: "btn", href: `https://wa.me/?text=${encodeURIComponent(`${digest.title}\n\n${digest.text}`)}`, target: "_blank", rel: "noopener noreferrer" }, "Share on WhatsApp"),
+      action("Copy summary", async () => { await navigator.clipboard.writeText(`${digest.title}\n\n${digest.text}`); toast("Copied."); })));
+  }
   main.append(h("div", { class: "card" }, h("h2", {}, "Unusual days"),
     digest.alerts.length
       ? h("ul", {}, digest.alerts.map((a) => h("li", {}, h("span", { class: `badge ${a.severity === "critical" ? "bad" : ""}` }, a.direction), " ", a.note)))

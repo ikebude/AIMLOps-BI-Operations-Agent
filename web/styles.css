@@ -68,6 +68,7 @@ button, .btn {
 }
 button:hover { border-color: var(--text-3); }
 button.primary { background: var(--ink); color: var(--ink-text); border-color: var(--ink); }
+a.btn { display: inline-block; text-decoration: none; color: inherit; }
 button.primary:hover { opacity: 0.9; }
 button.danger { color: var(--bad); }
 button.link { border: 0; background: none; padding: 0; text-decoration: underline; color: var(--text-2); }

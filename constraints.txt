@@ -1,5 +1,5 @@
 # Exact versions for reproducible installs: pip install -r requirements.txt -c constraints.txt
-# Dependabot proposes updates weekly; each update must pass CI before merging.
+# Dependabot proposes updates monthly, grouped; each update must pass CI before merging.
 numpy==2.5.5
 pandas==2.3.3
 PyYAML==6.0.5
