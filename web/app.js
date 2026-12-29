@@ -1,5 +1,5 @@
 // BI Operations Agent web app: sign-in, ask, data, meanings, team, API keys, activity, account, admin.
-import { h, add, clear, toast, notice, fmt, when, logo, plainName, plainValue, plainLabel, amount } from "./dom.js";
+import { h, add, deviceName, clear, toast, notice, fmt, when, logo, plainName, plainValue, plainLabel, amount, plainDay } from "./dom.js";
 import { api, download, session, ApiError } from "./api.js";
 import { chartFor } from "./chart.js";
 
@@ -345,7 +345,7 @@ async function accountPage(main) {
   signins.append(h("div", { class: "table-wrap" }, h("table", {},
     h("thead", {}, h("tr", {}, h("th", {}, "Browser"), h("th", {}, "Address"), h("th", {}, "Last used"), h("th", {}, ""))),
     h("tbody", {}, sessions.map((s) => h("tr", {},
-      h("td", { class: "small" }, s.user_agent || "Unknown"), h("td", { class: "mono small" }, s.ip || ""),
+      h("td", { class: "small", title: s.user_agent || "" }, deviceName(s.user_agent)), h("td", { class: "mono small" }, s.ip || ""),
       h("td", { class: "small muted" }, when(s.last_seen_at || s.created_at)),
       h("td", {}, s.current ? h("span", { class: "badge ok" }, "This one")
         : action("Sign out", async () => { await api("DELETE", `/v1/me/sessions/${s.id}`); render(); }, "link"))))))));
@@ -438,7 +438,7 @@ async function closedDaysCard(ws) {
     clear(list);
     if (!days.length) list.append(h("li", { class: "small muted" }, "No days added yet."));
     for (const d of days) {
-      list.append(h("li", { class: "small" }, `${d.date}: ${d.name} `,
+      list.append(h("li", { class: "small" }, `${plainDay(d.date)}: ${d.name} `,
         isOwner() ? action("Remove", async () => {
           const res = await api("PUT", `/v1/workspaces/${ws.id}/holidays`, { json: { days: data.yours.filter((x) => x.date !== d.date) } });
           data.yours = res.yours; draw(data.yours);
@@ -463,7 +463,7 @@ async function closedDaysCard(ws) {
     card.append(form);
   }
   const upcoming = data.national.filter((d) => d.date >= new Date().toISOString().slice(0, 10)).slice(0, 4);
-  if (upcoming.length) card.append(h("p", { class: "small muted mt-12" }, `Next public holidays: ${upcoming.map((d) => `${d.name} (${d.date})`).join(", ")}. ${data.note}`));
+  if (upcoming.length) card.append(h("p", { class: "small muted mt-12" }, `Next public holidays: ${upcoming.map((d) => `${d.name} (${plainDay(d.date)})`).join(", ")}. ${data.note}`));
   return card;
 }
 

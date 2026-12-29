@@ -110,3 +110,15 @@ export function logo() {
       )),
     "BI Operations Agent");
 }
+
+// "Chrome on Windows" from the long text a browser sends about itself.
+export function deviceName(ua) {
+  const first = (list) => (list.find(([re]) => re.test(ua || "")) || [])[1];
+  const browser = first([[/Edg(e|A|iOS)?\//, "Edge"], [/OPR\/|Opera/, "Opera"], [/SamsungBrowser/, "Samsung Internet"], [/Firefox\/|FxiOS/, "Firefox"], [/Chrome\/|CriOS/, "Chrome"], [/Safari\//, "Safari"]]);
+  const system = first([[/Android/, "Android"], [/iPhone/, "iPhone"], [/iPad/, "iPad"], [/Windows/, "Windows"], [/Mac OS X/, "Mac"], [/CrOS/, "Chromebook"], [/Linux/, "Linux"]]);
+  if (browser && system) return `${browser} on ${system}`;
+  return browser || system || "Another program";
+}
+
+/** "2027-01-01" as "1 Jan 2027". */
+export const plainDay = (iso) => new Date(`${iso}T12:00:00`).toLocaleDateString("en-GB", { day: "numeric", month: "short", year: "numeric" });

@@ -225,3 +225,19 @@ def test_owners_add_closed_days_and_everyone_sees_the_holidays(client: TestClien
     ha = {"Authorization": f"Bearer {analyst['token']}"}
     assert client.get(f"/v1/workspaces/{ws}/holidays", headers=ha).status_code == 200
     assert client.put(f"/v1/workspaces/{ws}/holidays", json={"days": []}, headers=ha).status_code == 403
+
+
+def test_amounts_that_moved_together_are_one_alert() -> None:
+    def alert(measure: str, column: str, change: float, value: str | None = "Lekki") -> dict:
+        return {"table": "s", "measure": measure, "column": column, "split": "branch", "value": value, "date": "2025-06-28",
+                "direction": "spike", "change_pct": change, "observed": 148.0, "usual": 100.0, "robust_z": 5.0,
+                "weekday": "Saturday", "_order": 9}
+
+    # Units come first in the file, but money is what the owner reads first.
+    out = own_monitor._finish([alert("units", "qty", 44.0), alert("sales", "sales_naira", 48.0), alert("cost", "cost_naira", 47.0)])
+    assert [a["measure"] for a in out] == ["sales"]
+    assert out[0]["note"].endswith("Units and cost moved with it.")
+    # Cost rising much faster than sales is its own news.
+    out = own_monitor._finish([alert("sales", "sales_naira", 35.0), alert("cost", "cost_naira", 90.0)])
+    assert {a["measure"] for a in out} == {"sales", "cost"}
+    assert all("moved with it" not in a["note"] for a in out)

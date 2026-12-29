@@ -170,6 +170,29 @@ def detect(defs: Dict[str, Any], db_file: Path) -> List[Dict[str, Any]]:
     return _finish(raw)
 
 
+SAME_MOVE_POINTS = 15     # sales up 48% and cost up 45% on one day is one piece of news
+
+
+def _lead_rank(a: Dict[str, Any]) -> int:
+    """Which amount speaks for the day: money coming in, then counts, then costs."""
+    if re.search(r"cost|expense|spend|discount|return|refund", a["measure"], re.I):
+        return 2
+    return 0 if _is_money(a["column"]) else 1
+
+
+def _fold_measures(alerts: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """Sales, cost and units of one branch on one day usually move together. Say it once."""
+    lead: Dict[tuple, Dict[str, Any]] = {}
+    out = []
+    for a in sorted(alerts, key=_lead_rank):
+        first = lead.setdefault((a["table"], a["split"], a["value"], a["date"], a["direction"]), a)
+        if first is not a and abs(first["change_pct"] - a["change_pct"]) <= SAME_MOVE_POINTS:
+            first.setdefault("with", []).append(a["measure"])
+            continue
+        out.append(a)
+    return out
+
+
 def _finish(raw: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
     """One alert per run of unusual days, branches folded into the business's own alert, plain notes."""
     runs: Dict[tuple, List[Dict[str, Any]]] = {}
@@ -195,6 +218,7 @@ def _finish(raw: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
             total.setdefault("parts", []).append({"split": a["split"], "value": a["value"], "change_pct": a["change_pct"]})
             continue
         out.append(a)
+    out = _fold_measures(out)
     for a in out:
         subject = f"{a['measure'].capitalize()} for {a['value']}" if a["value"] is not None else f"Total {a['measure']}"
         word = "above" if a["direction"] == "spike" else "below"
@@ -206,6 +230,9 @@ def _finish(raw: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
         if parts:
             names = ", ".join(str(p["value"]) for p in parts[:3])
             note += f" Mostly from {names}."
+        if a.get("with"):
+            names = [n if i else n.capitalize() for i, n in enumerate(a["with"])]
+            note += f" {', '.join(names[:-1]) + ' and ' if names[1:] else ''}{names[-1]} moved with it."
         a["note"] = note
         a["severity"] = "critical" if abs(a["robust_z"]) >= 6 else "warning"
         a.pop("_order", None)

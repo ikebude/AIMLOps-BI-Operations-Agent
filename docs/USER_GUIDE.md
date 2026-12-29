@@ -29,7 +29,7 @@ year", "how many sales in Ikeja last month". Each answer shows:
 
 - the result, as a figure, table or chart;
 - **Your data runs up to …**, the newest date in your data, so "this month" isn't mistaken for today;
-- how it was worked out, and **Show the SQL** for the exact query.
+- how it was worked out, and **Show the query behind this** for the exact query.
 
 If the app can't understand a question, it says so instead of guessing.
 
