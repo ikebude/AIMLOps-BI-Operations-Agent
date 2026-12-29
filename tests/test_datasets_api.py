@@ -99,7 +99,7 @@ def test_confirmed_definitions_answer_plain_english(client: TestClient) -> None:
     assert [row["month"] for row in r.json()["rows"]] == ["2025-01", "2025-02", "2025-03"]
 
     r = client.post("/v1/ask", json={"question": "tell me a joke"}, headers=_h(token, ws))
-    assert r.json()["status"] == "not_understood" and "amount ngn" in r.json()["summary_text"]
+    assert r.json()["status"] == "not_understood" and "these amounts: amount," in r.json()["summary_text"]
 
 
 def test_xlsx_upload(client: TestClient) -> None:

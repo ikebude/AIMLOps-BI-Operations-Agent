@@ -15,6 +15,7 @@ from typing import Optional, Tuple
 
 from src.bi_agent.accounts import ControlPlane, is_valid_workspace_id
 from src.bi_agent.datasets import list_tables, load_definitions
+from src.bi_agent.demo_compiler import DemoCompiler
 from src.bi_agent.engine import BIOperationsEngine
 from src.bi_agent.generic_compiler import GenericSemanticCompiler
 from src.bi_agent.monitor import KPIAnomalyMonitor
@@ -82,7 +83,7 @@ class WorkspaceRuntime:
         if definitions.get("status") == "confirmed":
             compiler = GenericSemanticCompiler(definitions)
         elif {"stores", "products", "daily_sales", "staff"}.issubset(tables):
-            compiler = None  # the built-in retail compiler for the demo data
+            compiler = DemoCompiler(db)
         else:
             compiler = GenericSemanticCompiler({"tables": {}})
         engine = BIOperationsEngine(db=db, guard=guard, compiler=compiler)  # type: ignore[arg-type]

@@ -129,7 +129,7 @@ def test_guard_refusal_is_reported_as_blocked(db: RetailDatabase) -> None:
     out = engine.ask("DROP TABLE stores")
     assert out["safe"] is False
     assert out["status"] == "blocked"
-    assert out["summary_text"].startswith("Blocked by SQLGuard")
+    assert out["summary_text"].startswith("I can only read your data, never change it")
 
 
 def test_successful_query_reports_ok_status(db: RetailDatabase) -> None:

@@ -892,13 +892,19 @@ class BIOperationsEngine:
         if len(rows) == 1 and len(columns) <= 3:
             return {"type": "kpi_card", "metrics": columns}
         dim_col = columns[0]
+        # A share next to an amount is shown in the table; drawn on the same axis it would vanish.
         num_cols = [
             c
             for c in columns[1:]
-            if any(isinstance(r.get(c), (int, float)) for r in rows)
+            if c != "share_pct" and any(isinstance(r.get(c), (int, float)) for r in rows)
         ]
+        names = [r.get(dim_col) for r in rows]
+        if len(set(names)) < len(names):
+            # Two splits at once ("by month and branch"): one bar per name would mix them up.
+            return {"type": "none", "x": None, "y": None}
         y_col = num_cols[0] if num_cols else columns[-1]
-        if "month" in dim_col or "year" in dim_col or "date" in dim_col:
+        over_time = ("month", "year", "date", "week_starting")
+        if dim_col == "day" or any(word in dim_col for word in over_time):
             chart_type = "line"
         else:
             chart_type = "bar"
@@ -910,19 +916,41 @@ class BIOperationsEngine:
             "row_count": len(rows),
         }
 
-    @staticmethod
-    def _format_value(col_name: str, val: Any) -> str:
+    def _format_value(self, col_name: str, val: Any) -> str:
         if val is None:
-            return "N/A"
-        if isinstance(val, (int, float)):
-            if "ngn" in col_name or "salary" in col_name or "payroll" in col_name or "price" in col_name or "cost" in col_name:
-                return f"₦{val:,.2f}"
+            return "nothing recorded"
+        if isinstance(val, (int, float)) and not isinstance(val, bool):
             if "pct" in col_name or "rate" in col_name:
-                return f"{val:.2f}%"
-            if isinstance(val, float):
-                return f"{val:,.2f}"
-            return f"{val:,}"
-        return str(val)
+                return f"{val:,.2f}".rstrip("0").rstrip(".") + "%"
+            # Kobo only matter in small amounts; the table under the answer has the exact figure.
+            whole = float(val) == int(val) or abs(val) >= 1000
+            text = f"{round(val):,}" if whole else f"{val:,.2f}"
+            if re.search(r"ngn|naira", col_name):
+                return f"₦{text}"
+            # The demo shop's prices are all in naira. In someone's own file the currency is only
+            # known when the column says so.
+            retail = "daily_sales" in getattr(self.guard, "allowed_tables", ())
+            if retail and re.search(r"salary|payroll|price|cost", col_name):
+                return f"₦{text}"
+            return text
+        text = str(val)
+        month = re.fullmatch(r"(\d{4})-(\d{2})", text)
+        if month and "month" in col_name:
+            return f"{list(MONTH_MAP)[int(month[2]) - 1].capitalize()} {month[1]}"
+        day = re.fullmatch(r"(\d{4})-(\d{2})-(\d{2})", text)
+        if day:
+            return f"{int(day[3])} {list(MONTH_MAP)[int(day[2]) - 1].capitalize()} {day[1]}"
+        return text
+
+    @staticmethod
+    def _plain_name(col: str) -> str:
+        """total_sales_naira is read out as "total sales"."""
+        name = re.sub(r"_(ngn|naira|usd)$", "", col)
+        name = re.sub(r"_pct$", "", name)
+        name = re.sub(r"^avg_", "average_", name)
+        name = re.sub(r"^min_", "smallest_", name)
+        name = re.sub(r"^max_", "largest_", name)
+        return {"row_count": "entries"}.get(name, name).replace("_", " ")
 
     def _build_summary_text(
         self,
@@ -932,30 +960,69 @@ class BIOperationsEngine:
         safe: bool,
         reason: Optional[str],
         status: str = "ok",
+        ranked: bool = False,
     ) -> str:
         if status == "error":
             # The guard accepted the SQL; the database (or a resource limit) stopped it.
             return f"The SQL passed the read-only guard but could not run: {reason}"
         if not safe:
-            return f"Blocked by SQLGuard: {reason}"
-        if not rows:
-            return "Query executed safely but returned 0 matching rows."
-        top = rows[0]
+            return f"I can only read your data, never change it, so I didn't run that. Blocked by SQLGuard: {reason}"
+        numbers = [c for c in columns if any(isinstance(r.get(c), (int, float)) for r in rows)]
+        names = [c for c in columns if c not in numbers]
+        if not rows or (not numbers and all(v is None for r in rows for v in r.values())):
+            latest = getattr(self.compiler, "latest_date", lambda: None)()
+            until = f" Your latest entry is {self._format_value('day', latest.isoformat())}." if latest else ""
+            return "Nothing in your data matches that." + until
+
+        def value(row: Dict[str, Any], col: str) -> str:
+            return self._format_value(col, row.get(col))
+
+        timed = re.compile(r"^(day|week_starting|month|year|weekday|period)$")
+
+        def called(row: Dict[str, Any]) -> str:
+            # "Ikeja, March 2025" reads better than "March 2025, Ikeja".
+            return ", ".join(value(row, c) for c in sorted(names, key=lambda c: bool(timed.match(c))))
+
+        first = rows[0]
         if len(rows) == 1:
-            parts = [f"{col}={self._format_value(col, top.get(col))}" for col in columns]
-            return f"Result for '{question}': " + ", ".join(parts) + "."
-        lead_parts = [f"{col}={self._format_value(col, top.get(col))}" for col in columns[:3]]
-        return (
-            f"Returned {len(rows)} rows. Top record: "
-            + ", ".join(lead_parts)
-            + "."
-        )
+            if not names:
+                said = ", ".join(f"{self._plain_name(c)}: {value(first, c)}" for c in numbers)
+                return said[0].upper() + said[1:] + "."
+            if not numbers:
+                return called(first) + "."
+            return f"{called(first)}, with " + " and ".join(f"{self._plain_name(c)} of {value(first, c)}" for c in numbers) + "."
+        if not names or not numbers:
+            return f"{len(rows)} results."
+        main = numbers[0]
+        counted = [r for r in rows if isinstance(r.get(main), (int, float))]
+        high = max(counted, key=lambda r: r[main])
+        low = min(counted, key=lambda r: r[main])
+        if high[main] == low[main]:
+            return f"All {len(rows)} are the same: {value(high, main)}."
+        falling = all(a[main] >= b[main] for a, b in zip(counted, counted[1:]))
+        rising = all(a[main] <= b[main] for a, b in zip(counted, counted[1:]))
+        over_time = any(re.search(r"month|year|week|day|date|period", c) for c in names)
+        if (over_time and not ranked) or not (falling or rising):
+            word = "for"
+            if len(names) == 1:
+                word = "in" if re.search(r"month|year", names[0]) else "on" if re.search(r"day|date", names[0]) else "for"
+                word = "in the week from" if names[0] == "week_starting" else word
+
+            def place(row: Dict[str, Any]) -> str:
+                return f"{word} {called(row)}"
+
+            return f"Highest {place(high)} ({value(high, main)}), lowest {place(low)} ({value(low, main)})."
+        then = [f"{called(r)} ({value(r, main)})" for r in rows[1:3]]
+        return f"{called(first)} is {'highest' if falling else 'lowest'} at {value(first, main)}, then {' and '.join(then)}."
 
     def ask(self, question: str) -> Dict[str, Any]:
         """Translate a natural language question into SQL, validate via SQLGuard, execute, and summarize."""
         t0 = time.perf_counter()
 
         candidate_sql: Optional[str] = None
+        # How the question was read, in words, or the word that got in the way. Only the
+        # own-data compiler can say this; AI-written SQL has no such reading.
+        read: Any = None
         used_provider = "semantic_compiler"
         uses_llm = self.provider in ("anthropic", "openai", "ollama")
         if uses_llm and self.llm_mode == "first":
@@ -963,11 +1030,13 @@ class BIOperationsEngine:
             if candidate_sql:
                 used_provider = self.provider
         if not candidate_sql:
-            candidate_sql = self.compiler.compile(question)
+            reader = getattr(self.compiler, "read", None)
+            read = reader(question) if reader else None
+            candidate_sql = read.sql if read else self.compiler.compile(question)
             if uses_llm and self.llm_mode != "first" and candidate_sql.strip() == NOT_UNDERSTOOD:
                 llm_sql = self._call_external_llm(question)
                 if llm_sql:
-                    candidate_sql, used_provider = llm_sql, self.provider
+                    candidate_sql, used_provider, read = llm_sql, self.provider, None
 
         if candidate_sql.strip() == NOT_UNDERSTOOD:
             return {
@@ -975,7 +1044,9 @@ class BIOperationsEngine:
                 "sql": None,
                 "rows": [],
                 "columns": [],
-                "summary_text": getattr(self.compiler, "not_understood_message", NOT_UNDERSTOOD_MESSAGE),
+                "summary_text": (read.problem if read else None)
+                or getattr(self.compiler, "not_understood_message", NOT_UNDERSTOOD_MESSAGE),
+                "suggestion": read.suggestion if read else None,
                 "chart_spec": {"type": "none", "x": None, "y": None},
                 "latency_ms": round((time.perf_counter() - t0) * 1000.0, 3),
                 "safe": True,
@@ -1025,8 +1096,10 @@ class BIOperationsEngine:
             "rows": rows,
             "columns": columns,
             "summary_text": self._build_summary_text(
-                question, columns, rows, safe=True, reason=None
+                question, columns, rows, safe=True, reason=None,
+                ranked=bool(read and read.reading and read.reading.startswith(("The top ", "The bottom "))),
             ),
+            "reading": read.reading if read else None,
             "chart_spec": self._build_chart_spec(columns, rows),
             "latency_ms": latency_ms,
             "safe": True,

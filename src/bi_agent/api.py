@@ -227,6 +227,9 @@ class AskResponse(BaseModel):
     rows: List[Dict[str, Any]]
     columns: List[str]
     summary_text: str
+    # The question in words, as the agent read it, and a likely fix for a misspelt name.
+    reading: Optional[str] = None
+    suggestion: Optional[str] = None
     chart_spec: Dict[str, Any]
     latency_ms: float
     safe: bool
