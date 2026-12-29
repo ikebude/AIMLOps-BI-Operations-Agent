@@ -332,7 +332,7 @@ async function accountPage(main) {
 
   // Where you're signed in, so a lost phone or a shared computer can be signed out from here.
   const signins = h("div", { class: "card" }, h("h2", {}, "Where you're signed in"),
-    h("p", { class: "small muted" }, "A sign-in ends after 12 hours without use, or 7 days at most."));
+    h("p", { class: "small muted" }, "A sign-in ends after an hour without use, or 7 days at most."));
   const { sessions } = await api("GET", "/v1/me/sessions");
   signins.append(h("div", { class: "table-wrap" }, h("table", {},
     h("thead", {}, h("tr", {}, h("th", {}, "Browser"), h("th", {}, "Address"), h("th", {}, "Last used"), h("th", {}, ""))),

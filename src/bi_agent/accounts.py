@@ -31,7 +31,7 @@ from src.bi_agent import passwords, reqctx
 ROLES = ("owner", "analyst")
 SESSION_TTL_SECONDS = int(os.getenv("BI_AGENT_SESSION_TTL_SECONDS", str(7 * 24 * 3600)))
 # A sign-in nobody has used for this long ends, even before its seven days are up.
-SESSION_IDLE_SECONDS = int(os.getenv("BI_AGENT_SESSION_IDLE_SECONDS", str(12 * 3600)))
+SESSION_IDLE_SECONDS = int(os.getenv("BI_AGENT_SESSION_IDLE_SECONDS", str(60 * 60)))
 API_KEY_PREFIX = "bia_"
 MIN_PASSWORD_LEN = 10
 MAX_PASSWORD_LEN = 256

@@ -56,7 +56,7 @@ end. When a plan ends the workspace moves to the free plan and nothing is delete
 ## 7. Your data, your choice
 
 - **Your account → Where you're signed in**: end a sign-in on a lost phone or shared computer.
-  Sign-ins also end after 12 hours without use.
+  Sign-ins also end after an hour without use.
 - **Team → Download everything**: a zip with each of your tables as CSV, the column meanings, the
   people and the activity log.
 - **Team → Close this workspace**: deletes it and its data (type its name to confirm).
