@@ -26,8 +26,12 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Dict, Iterator, List, Optional
 
+from src.bi_agent import passwords, reqctx
+
 ROLES = ("owner", "analyst")
 SESSION_TTL_SECONDS = int(os.getenv("BI_AGENT_SESSION_TTL_SECONDS", str(7 * 24 * 3600)))
+# A sign-in nobody has used for this long ends, even before its seven days are up.
+SESSION_IDLE_SECONDS = int(os.getenv("BI_AGENT_SESSION_IDLE_SECONDS", str(12 * 3600)))
 API_KEY_PREFIX = "bia_"
 MIN_PASSWORD_LEN = 10
 MAX_PASSWORD_LEN = 256
@@ -138,6 +142,14 @@ CREATE TABLE IF NOT EXISTS payments (
     paid_at REAL
 );
 CREATE INDEX IF NOT EXISTS idx_payments_ws ON payments(workspace_id, created_at);
+-- One row per renewal reminder sent, so a restart never sends the same one twice.
+CREATE TABLE IF NOT EXISTS reminders_sent (
+    workspace_id TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+    period_end REAL NOT NULL,
+    kind TEXT NOT NULL,
+    sent_at REAL NOT NULL,
+    PRIMARY KEY (workspace_id, period_end, kind)
+);
 CREATE INDEX IF NOT EXISTS idx_tokens_purpose ON one_time_tokens(purpose, workspace_id);
 CREATE INDEX IF NOT EXISTS idx_outbox_pending ON outbox(sent_at);
 CREATE INDEX IF NOT EXISTS idx_sessions_user ON sessions(user_id);
@@ -211,11 +223,14 @@ def normalise_email(email: str) -> str:
     return cleaned
 
 
-def _check_password(password: str) -> None:
+def _check_password(password: str, email: Optional[str] = None, workspace: Optional[str] = None) -> None:
     if not isinstance(password, str) or not (MIN_PASSWORD_LEN <= len(password) <= MAX_PASSWORD_LEN):
         raise AccountError(
             f"Password must be {MIN_PASSWORD_LEN} to {MAX_PASSWORD_LEN} characters.", 422
         )
+    reason = passwords.problem(password, email, workspace)
+    if reason:
+        raise AccountError(reason, 422)
 
 
 def _clean_name(name: str, what: str) -> str:
@@ -284,6 +299,20 @@ class ControlPlane:
                 conn.execute("ALTER TABLE users ADD COLUMN email_verified INTEGER NOT NULL DEFAULT 0")
             if "weekly_digest" not in columns:
                 conn.execute("ALTER TABLE users ADD COLUMN weekly_digest INTEGER NOT NULL DEFAULT 1")
+            # Where each audit entry and session came from, and idle sign-out (Dec 2026).
+            audit_cols = {r["name"] for r in conn.execute("PRAGMA table_info(audit_log)")}
+            for col in ("ip", "user_agent", "request_id"):
+                if col not in audit_cols:
+                    conn.execute(f"ALTER TABLE audit_log ADD COLUMN {col} TEXT")
+            session_cols = {r["name"] for r in conn.execute("PRAGMA table_info(sessions)")}
+            for col, kind in (("last_seen_at", "REAL"), ("ip", "TEXT"), ("user_agent", "TEXT")):
+                if col not in session_cols:
+                    conn.execute(f"ALTER TABLE sessions ADD COLUMN {col} {kind}")
+            if "last_used_at" not in {r["name"] for r in conn.execute("PRAGMA table_info(api_keys)")}:
+                conn.execute("ALTER TABLE api_keys ADD COLUMN last_used_at REAL")
+            # Paying for 3 or 12 months at once (Dec 2026).
+            if "months" not in {r["name"] for r in conn.execute("PRAGMA table_info(payments)")}:
+                conn.execute("ALTER TABLE payments ADD COLUMN months INTEGER NOT NULL DEFAULT 1")
 
     @contextmanager
     def _conn(self) -> Iterator[sqlite3.Connection]:
@@ -308,9 +337,12 @@ class ControlPlane:
         workspace_id: Optional[str] = None,
         detail: Optional[str] = None,
     ) -> None:
+        meta = reqctx.get()
         conn.execute(
-            "INSERT INTO audit_log (at, actor_user_id, workspace_id, action, detail) VALUES (?, ?, ?, ?, ?)",
-            (time.time(), actor_user_id, workspace_id, action, detail),
+            "INSERT INTO audit_log (at, actor_user_id, workspace_id, action, detail, ip, user_agent, request_id) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            (time.time(), actor_user_id, workspace_id, action, detail, meta.get("ip"), meta.get("user_agent"),
+             meta.get("request_id")),
         )
 
     def log(self, actor: User, workspace_id: Optional[str], action: str, detail: Optional[str]) -> None:
@@ -318,7 +350,7 @@ class ControlPlane:
             self._audit(conn, action, actor.id, workspace_id, detail)
 
     def audit_entries(self, workspace_id: Optional[str] = None, limit: int = 200) -> List[Dict[str, Any]]:
-        sql = "SELECT at, actor_user_id, workspace_id, action, detail FROM audit_log"
+        sql = "SELECT at, actor_user_id, workspace_id, action, detail, ip, user_agent, request_id FROM audit_log"
         params: tuple = ()
         if workspace_id:
             sql += " WHERE workspace_id = ?"
@@ -330,7 +362,7 @@ class ControlPlane:
     # ---- users and sessions --------------------------------------------------------------
     def signup(self, email: str, password: str, workspace_name: str) -> tuple[User, Workspace]:
         email = normalise_email(email)
-        _check_password(password)
+        _check_password(password, email, workspace_name)
         ws_name = _clean_name(workspace_name, "Workspace name")
         pw_hash = hash_password(password)
         is_admin = 1 if email in _admin_emails() else 0
@@ -382,9 +414,11 @@ class ControlPlane:
         now = time.time()
         with self._conn() as conn:
             conn.execute("DELETE FROM sessions WHERE expires_at < ?", (now,))
+            meta = reqctx.get()
             conn.execute(
-                "INSERT INTO sessions (token_hash, user_id, expires_at, created_at) VALUES (?, ?, ?, ?)",
-                (_sha256(token), user.id, now + SESSION_TTL_SECONDS, now),
+                "INSERT INTO sessions (token_hash, user_id, expires_at, created_at, last_seen_at, ip, user_agent) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                (_sha256(token), user.id, now + SESSION_TTL_SECONDS, now, now, meta.get("ip"), meta.get("user_agent")),
             )
             self._audit(conn, "user.login", actor_user_id=user.id)
         return token
@@ -394,18 +428,98 @@ class ControlPlane:
             return None
         with self._conn() as conn:
             row = conn.execute(
-                "SELECT u.id, u.email, u.is_admin, u.email_verified, s.expires_at FROM sessions s "
+                "SELECT u.id, u.email, u.is_admin, u.email_verified, s.expires_at, s.last_seen_at FROM sessions s "
                 "JOIN users u ON u.id = s.user_id WHERE s.token_hash = ?",
                 (_sha256(token),),
             ).fetchone()
-        if row is None or row["expires_at"] < time.time():
-            return None
+            now = time.time()
+            if row is None or row["expires_at"] < now:
+                return None
+            seen = row["last_seen_at"] or now
+            if now - seen > SESSION_IDLE_SECONDS:
+                # Left signed in and unused: sign out, like a bank app does.
+                conn.execute("DELETE FROM sessions WHERE token_hash = ?", (_sha256(token),))
+                return None
+            if now - seen > 60:  # one write a minute at most
+                conn.execute("UPDATE sessions SET last_seen_at = ? WHERE token_hash = ?", (now, _sha256(token)))
         return User(
             id=int(row["id"]),
             email=row["email"],
             is_admin=bool(row["is_admin"]),
             email_verified=bool(row["email_verified"]),
         )
+
+    def list_sessions(self, user: User, current_token: str) -> List[Dict[str, Any]]:
+        """The places this person is signed in, newest first. ``id`` is a short handle, not the token."""
+        with self._conn() as conn:
+            rows = conn.execute(
+                "SELECT token_hash, created_at, last_seen_at, ip, user_agent FROM sessions "
+                "WHERE user_id = ? AND expires_at > ? ORDER BY COALESCE(last_seen_at, created_at) DESC",
+                (user.id, time.time()),
+            ).fetchall()
+        current = _sha256(current_token or "")
+        return [{"id": r["token_hash"][:16], "created_at": r["created_at"], "last_seen_at": r["last_seen_at"],
+                 "ip": r["ip"], "user_agent": r["user_agent"], "current": r["token_hash"] == current} for r in rows]
+
+    def end_session(self, user: User, session_id: str) -> None:
+        if not re.fullmatch(r"[0-9a-f]{16}", session_id or ""):
+            raise AccountError("No such sign-in.", 404)
+        with self._conn() as conn:
+            cur = conn.execute("DELETE FROM sessions WHERE user_id = ? AND substr(token_hash, 1, 16) = ?",
+                               (user.id, session_id))
+            if cur.rowcount == 0:
+                raise AccountError("No such sign-in.", 404)
+            self._audit(conn, "user.session_end", actor_user_id=user.id)
+
+    def end_other_sessions(self, user: User, keep_token: str) -> int:
+        with self._conn() as conn:
+            n = conn.execute("DELETE FROM sessions WHERE user_id = ? AND token_hash != ?",
+                             (user.id, _sha256(keep_token or ""))).rowcount
+            self._audit(conn, "user.sessions_end_others", actor_user_id=user.id, detail=f"{n} ended")
+        return n
+
+    # ---- closing accounts and workspaces --------------------------------------------------
+    def check_password(self, user: User, password: str) -> bool:
+        with self._conn() as conn:
+            row = conn.execute("SELECT password_hash FROM users WHERE id = ?", (user.id,)).fetchone()
+        return bool(row) and verify_password(password or "", row["password_hash"])
+
+    def deletion_plan(self, user: User) -> tuple[List[str], List[str]]:
+        """(workspaces that go with the account, names of workspaces that block it).
+
+        A workspace goes with the account when this person is its only member. It blocks the
+        deletion when they are its only owner but other people are in it."""
+        delete: List[str] = []
+        blocked: List[str] = []
+        with self._conn() as conn:
+            rows = conn.execute(
+                "SELECT m.workspace_id, w.name, m.role, "
+                "(SELECT COUNT(*) FROM memberships x WHERE x.workspace_id = m.workspace_id) AS n, "
+                "(SELECT COUNT(*) FROM memberships x WHERE x.workspace_id = m.workspace_id AND x.role = 'owner') AS owners "
+                "FROM memberships m JOIN workspaces w ON w.id = m.workspace_id WHERE m.user_id = ?",
+                (user.id,),
+            ).fetchall()
+        for r in rows:
+            if r["n"] == 1:
+                delete.append(r["workspace_id"])
+            elif r["role"] == "owner" and r["owners"] == 1:
+                blocked.append(r["name"])
+        return delete, blocked
+
+    def delete_workspace(self, actor: User, workspace_id: str) -> None:
+        """Remove the workspace, its people, keys, invitations and plan. The audit trail stays."""
+        with self._conn() as conn:
+            conn.execute("DELETE FROM one_time_tokens WHERE workspace_id = ?", (workspace_id,))
+            if conn.execute("DELETE FROM workspaces WHERE id = ?", (workspace_id,)).rowcount == 0:
+                raise AccountError("No workspace with that id.", 404)
+            self._audit(conn, "workspace.close", actor.id, workspace_id)
+
+    def delete_user(self, user: User) -> None:
+        with self._conn() as conn:
+            conn.execute("DELETE FROM one_time_tokens WHERE user_id = ? OR created_by = ?", (user.id, user.id))
+            conn.execute("DELETE FROM outbox WHERE to_email = ? AND sent_at IS NULL", (user.email,))
+            conn.execute("DELETE FROM users WHERE id = ?", (user.id,))
+            self._audit(conn, "user.delete", actor_user_id=user.id)
 
     def revoke_session(self, token: str) -> None:
         with self._conn() as conn:
@@ -597,7 +711,7 @@ class ControlPlane:
         return User(id=user_id, email=user_row["email"], is_admin=bool(user_row["is_admin"]), email_verified=True)
 
     def change_password(self, user: User, current: str, new_password: str, keep_session: str) -> None:
-        _check_password(new_password)
+        _check_password(new_password, user.email)
         with self._conn() as conn:
             row = conn.execute("SELECT password_hash FROM users WHERE id = ?", (user.id,)).fetchone()
         if row is None or not verify_password(current or "", row["password_hash"]):
@@ -723,7 +837,7 @@ class ControlPlane:
     def list_api_keys(self, workspace_id: str) -> List[Dict[str, Any]]:
         with self._conn() as conn:
             rows = conn.execute(
-                "SELECT id, name, key_prefix AS prefix, created_at, revoked_at FROM api_keys "
+                "SELECT id, name, key_prefix AS prefix, created_at, revoked_at, last_used_at FROM api_keys "
                 "WHERE workspace_id = ? ORDER BY id",
                 (workspace_id,),
             ).fetchall()
@@ -744,10 +858,15 @@ class ControlPlane:
             return None
         with self._conn() as conn:
             row = conn.execute(
-                "SELECT workspace_id FROM api_keys WHERE key_hash = ? AND revoked_at IS NULL",
+                "SELECT id, workspace_id, last_used_at FROM api_keys WHERE key_hash = ? AND revoked_at IS NULL",
                 (_sha256(raw),),
             ).fetchone()
-        return row["workspace_id"] if row else None
+            if row is None:
+                return None
+            now = time.time()
+            if not row["last_used_at"] or now - row["last_used_at"] > 60:  # so owners can spot unused keys
+                conn.execute("UPDATE api_keys SET last_used_at = ? WHERE id = ?", (now, row["id"]))
+        return row["workspace_id"]
 
     # ---- platform admin ------------------------------------------------------------------
     def admin_list_workspaces(self) -> List[Dict[str, Any]]:

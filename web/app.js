@@ -1,6 +1,6 @@
 // BI Operations Agent web app: sign-in, ask, data, meanings, team, API keys, activity, account, admin.
 import { h, clear, toast, notice, fmt, when, logo } from "./dom.js";
-import { api, session, ApiError } from "./api.js";
+import { api, download, session, ApiError } from "./api.js";
 import { chartFor } from "./chart.js";
 
 const root = document.getElementById("root");
@@ -126,7 +126,9 @@ function shell(path, page) {
       h("div", { class: "foot" },
         h("div", {}, state.user?.email),
         state.user && !state.user.email_verified ? h("a", { href: "#/account", class: "small" }, "Confirm your email") : null,
-        h("button", { class: "link", type: "button", onclick: signOut }, "Sign out")),
+        h("button", { class: "link", type: "button", onclick: signOut }, "Sign out"),
+        h("div", { class: "small muted mt-12" }, h("a", { href: "/legal/terms" }, "Terms"), " · ",
+          h("a", { href: "/legal/privacy" }, "Privacy"), " · ", h("a", { href: "/legal/refunds" }, "Refunds"))),
     ),
     main);
   switcher.id = "ws";
@@ -160,7 +162,9 @@ function pageHead(title, subtitle, ...right) {
 
 // ---- sign in / sign up -----------------------------------------------------------------
 function authCard(title, form, footer) {
-  return h("div", { class: "auth" }, h("div", { class: "auth-card" }, logo(), h("div", { class: "card" }, h("h1", {}, title), form), footer));
+  return h("div", { class: "auth" }, h("div", { class: "auth-card" }, logo(), h("div", { class: "card" }, h("h1", {}, title), form), footer,
+    h("p", { class: "small muted mt-12" }, h("a", { href: "/legal/terms" }, "Terms"), " · ", h("a", { href: "/legal/privacy" }, "Privacy"), " · ",
+      h("a", { href: "/legal/refunds" }, "Refunds"))));
 }
 
 function signInPage() {
@@ -325,6 +329,37 @@ async function accountPage(main) {
   const digestCard = h("div", { class: "card" }, h("h2", {}, "Emails"),
     h("div", { class: "row" }, digestBox, h("label", { for: "digest" }, "Send me the weekly summary for workspaces I own")));
   main.append(pageHead("Your account"), emailCard, digestCard, h("div", { class: "card" }, h("h2", {}, "Password"), pwForm));
+
+  // Where you're signed in, so a lost phone or a shared computer can be signed out from here.
+  const signins = h("div", { class: "card" }, h("h2", {}, "Where you're signed in"),
+    h("p", { class: "small muted" }, "A sign-in ends after 12 hours without use, or 7 days at most."));
+  const { sessions } = await api("GET", "/v1/me/sessions");
+  signins.append(h("div", { class: "table-wrap" }, h("table", {},
+    h("thead", {}, h("tr", {}, h("th", {}, "Browser"), h("th", {}, "Address"), h("th", {}, "Last used"), h("th", {}, ""))),
+    h("tbody", {}, sessions.map((s) => h("tr", {},
+      h("td", { class: "small" }, s.user_agent || "Unknown"), h("td", { class: "mono small" }, s.ip || ""),
+      h("td", { class: "small muted" }, when(s.last_seen_at || s.created_at)),
+      h("td", {}, s.current ? h("span", { class: "badge ok" }, "This one")
+        : action("Sign out", async () => { await api("DELETE", `/v1/me/sessions/${s.id}`); render(); }, "link"))))))));
+  if (sessions.length > 1) {
+    signins.append(h("div", { class: "row mt-12" }, action("Sign out everywhere else", async () => {
+      const res = await api("POST", "/v1/me/sessions/end-others"); toast(`Signed out of ${res.ended} other place${res.ended === 1 ? "" : "s"}.`); render();
+    })));
+  }
+  main.append(signins);
+
+  const pw = h("input", { type: "password", id: "del-pw", autocomplete: "current-password" });
+  const confirmIn = h("input", { type: "text", id: "del-confirm", placeholder: "DELETE", autocomplete: "off" });
+  main.append(h("div", { class: "card" }, h("h2", {}, "Delete your account"),
+    h("p", { class: "small muted" }, "This deletes your account and every workspace where you are the only person, with all its data. Workspaces you share stay with the others; if you are their only owner, make someone else an owner first. It can't be undone, so download anything you want to keep first."),
+    h("label", { for: "del-pw" }, "Your password"), pw,
+    h("label", { for: "del-confirm" }, "Type DELETE to confirm"), confirmIn,
+    h("div", { class: "row mt-12" }, action("Delete my account", async () => {
+      await api("POST", "/v1/me/delete", { json: { password: pw.value, confirm: confirmIn.value } });
+      session.clear();
+      window.location.hash = "#/signin";
+      toast("Your account is deleted.");
+    }, "danger"))));
 }
 
 // ---- this week: summary and unusual days ------------------------------------------------
@@ -441,6 +476,15 @@ async function billingPage(main, ws) {
       meter("People, invitations included", b.usage.members, plan.members),
       h("p", { class: "small muted mt-12" }, ends, b.enforced ? "" : " · Limits are shown but not enforced on this server.")));
 
+  // How long to pay for: 1, 3 or 12 months (a year costs ten months).
+  const terms = b.terms || [{ months: 1, pay_for_months: 1 }];
+  let months = 1;
+  const termPick = owner && b.payments_enabled && terms.length > 1 ? h("div", { class: "row mb-12" },
+    h("label", { for: "term" }, "Pay for"),
+    h("select", { id: "term", onchange: (e) => { months = Number(e.target.value); } },
+      terms.map((t) => h("option", { value: String(t.months) },
+        t.months === 1 ? "1 month" : t.pay_for_months < t.months ? `${t.months} months (${t.months - t.pay_for_months} free)` : `${t.months} months`))),
+    h("span", { class: "small muted" }, "Plans don't renew by themselves. Owners get an email 7, 3 and 1 days before the end.")) : null;
   const cards = b.plans.map((p) => h("div", { class: `card plan${p.code === plan.code ? " current" : ""}` },
     h("h2", {}, p.name), h("div", { class: "price" }, naira(p.price_ngn), p.price_ngn ? h("span", { class: "small muted" }, " a month") : null),
     h("ul", {},
@@ -448,10 +492,11 @@ async function billingPage(main, ws) {
       h("li", {}, `${p.members} people`),
       h("li", {}, `${p.datasets} datasets, files up to ${p.max_upload_mb} MB`)),
     p.code === plan.code && p.code !== "free" && owner && b.payments_enabled
-      ? action("Pay for 30 more days", () => checkout(ws, p.code), "")
+      ? action("Pay to extend", () => checkout(ws, p.code, months), "")
       : p.code === plan.code ? h("span", { class: "badge" }, "Current plan")
-      : p.price_ngn && owner && b.payments_enabled ? action(`Choose ${p.name}`, () => checkout(ws, p.code), "primary")
+      : p.price_ngn && owner && b.payments_enabled ? action(`Choose ${p.name}`, () => checkout(ws, p.code, months), "primary")
       : null));
+  if (termPick) main.append(termPick);
   main.append(h("div", { class: "grid-3" }, ...cards));
   if (owner && !b.payments_enabled) main.append(notice("warn", "Online payments aren't set up on this server yet. Contact the provider to change plans."));
   if (!owner) main.append(h("p", { class: "small muted" }, "Only owners can change the plan."));
@@ -460,14 +505,14 @@ async function billingPage(main, ws) {
     main.append(h("div", { class: "card" }, h("h2", {}, "Payments"), h("div", { class: "table-wrap" }, h("table", {},
       h("thead", {}, h("tr", {}, h("th", {}, "Started"), h("th", {}, "Plan"), h("th", { class: "num" }, "Amount"), h("th", {}, "Status"), h("th", {}, "Reference"))),
       h("tbody", {}, b.payments.map((p) => h("tr", {},
-        h("td", { class: "small muted" }, when(p.created_at)), h("td", {}, p.plan), h("td", { class: "num" }, naira(p.amount_kobo / 100)),
+        h("td", { class: "small muted" }, when(p.created_at)), h("td", {}, `${p.plan}${p.months > 1 ? ` × ${p.months} months` : ""}`), h("td", { class: "num" }, naira(p.amount_kobo / 100)),
         h("td", {}, h("span", { class: `badge ${p.status === "paid" ? "ok" : p.status === "failed" ? "bad" : ""}` }, p.status)),
         h("td", { class: "mono small" }, p.reference))))))));
   }
 }
 
-async function checkout(ws, plan) {
-  const res = await api("POST", `/v1/workspaces/${ws.id}/billing/checkout`, { json: { plan } });
+async function checkout(ws, plan, months = 1) {
+  const res = await api("POST", `/v1/workspaces/${ws.id}/billing/checkout`, { json: { plan, months } });
   const url = new URL(res.authorization_url);
   // The server only returns Paystack addresses; check again before leaving the app.
   if (url.protocol !== "https:" || !url.hostname.endsWith(".paystack.com")) throw new ApiError(502, "Unexpected payment page.");
@@ -751,6 +796,20 @@ async function teamPage(main, ws) {
         if (m.id === state.user.id) { await loadMe(); session.workspace = state.workspaces[0]?.id || null; }
         render();
       }, "danger") : null))))))));
+  if (owner) {
+    const nameIn = h("input", { type: "text", id: "close-name", autocomplete: "off", placeholder: ws.name });
+    main.append(h("div", { class: "card" }, h("h2", {}, "This workspace's data"),
+      h("p", { class: "small muted" }, "Download everything this workspace holds: each of your tables as a CSV file, the column meanings, the people and the activity log."),
+      action("Download everything", () => download(`/v1/workspaces/${ws.id}/export`, `bi-agent-${ws.id}.zip`)),
+      h("h3", { class: "mt-16" }, "Close this workspace"),
+      h("p", { class: "small muted" }, "Closing deletes the workspace, its data, its people's access and its keys. It can't be undone."),
+      h("label", { for: "close-name" }, `Type ${ws.name} to confirm`), nameIn,
+      h("div", { class: "row mt-12" }, action("Close workspace", async () => {
+        await api("POST", `/v1/workspaces/${ws.id}/close`, { json: { confirm_name: nameIn.value } });
+        toast(`${ws.name} is closed.`);
+        await loadMe(); session.workspace = state.workspaces[0]?.id || null; window.location.hash = "#/ask"; render();
+      }, "danger"))));
+  }
 }
 
 // ---- API keys --------------------------------------------------------------------------
@@ -780,15 +839,18 @@ async function keysPage(main, ws) {
 function auditTable(entries) {
   if (!entries.length) return h("div", { class: "empty" }, "Nothing recorded yet.");
   return h("div", { class: "table-wrap" }, h("table", {},
-    h("thead", {}, h("tr", {}, h("th", {}, "When"), h("th", {}, "What"), h("th", {}, "Details"), h("th", {}, "By user"))),
+    h("thead", {}, h("tr", {}, h("th", {}, "When"), h("th", {}, "What"), h("th", {}, "Details"), h("th", {}, "By user"), h("th", {}, "From"))),
     h("tbody", {}, entries.map((e) => h("tr", {},
-      h("td", { class: "small muted" }, when(e.at)), h("td", { class: "mono" }, e.action), h("td", { class: "small" }, e.detail || ""), h("td", { class: "small muted" }, e.actor_user_id ?? ""))))));
+      h("td", { class: "small muted" }, when(e.at)), h("td", { class: "mono" }, e.action), h("td", { class: "small" }, e.detail || ""), h("td", { class: "small muted" }, e.actor_user_id ?? ""),
+      h("td", { class: "small muted", title: e.user_agent || "" }, e.ip || ""))))));
 }
 
 async function activityPage(main, ws) {
   if (!isOwner()) { main.append(notice("warn", "Only owners can see activity.")); return; }
   const { entries } = await api("GET", `/v1/workspaces/${ws.id}/audit`);
-  main.append(pageHead("Activity", "Changes to this workspace's people, keys and data."), h("div", { class: "card" }, auditTable(entries)));
+  main.append(pageHead("Activity", "Changes to this workspace's people, keys and data, with where each came from.",
+    action("Download as CSV", () => download(`/v1/workspaces/${ws.id}/audit?format=csv`, `activity-${ws.id}.csv`))),
+    h("div", { class: "card" }, auditTable(entries)));
 }
 
 async function adminPage(main) {

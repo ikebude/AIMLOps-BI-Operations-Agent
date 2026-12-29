@@ -25,7 +25,8 @@ def client(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> TestClient:
     monkeypatch.setenv("BI_AGENT_CONTROL_DB", str(tmp_path / "control.db"))
     monkeypatch.setenv("BI_AGENT_WORKSPACE_DIR", str(tmp_path / "workspaces"))
     monkeypatch.setenv("BI_AGENT_ADMIN_EMAILS", "admin@b.co")
-    for name in ("BI_AGENT_PAYSTACK_SECRET_KEY", "BI_AGENT_BILLING_ENFORCE", "BI_AGENT_API_KEY", "BI_AGENT_SMTP_HOST"):
+    for name in ("BI_AGENT_PAYSTACK_SECRET_KEY", "BI_AGENT_PAYSTACK_WEBHOOK_SECRET", "BI_AGENT_BILLING_ENFORCE",
+                 "BI_AGENT_API_KEY", "BI_AGENT_SMTP_HOST"):
         monkeypatch.delenv(name, raising=False)
     return TestClient(app)
 
@@ -190,6 +191,21 @@ def test_signed_webhook_upgrades_the_workspace_once(client: TestClient, monkeypa
     # Paystack retries webhooks; a repeat must not add another month.
     client.post("/v1/billing/paystack/webhook", content=raw, headers=headers)
     assert client.get(f"/v1/workspaces/{ws}/billing", headers=_h(token)).json()["current_period_end"] == end
+
+
+def test_newer_timed_paystack_signature_is_accepted(client: TestClient, monkeypatch: pytest.MonkeyPatch) -> None:
+    from src.bi_agent import paystack_sig
+
+    token, ws = _signup(client, "ada@b.co")
+    ref = _start_checkout(client, monkeypatch, token, ws)
+    monkeypatch.setenv("BI_AGENT_PAYSTACK_WEBHOOK_SECRET", "whsec_test_1")
+    raw = json.dumps(_charge(ref, billing.plans()["starter"].price_ngn * 100)).encode()
+    now = int(time.time())
+    stale = f"t={now - 600},v1=whk_1:{paystack_sig.sign(raw, 'whsec_test_1', now - 600)}"
+    assert client.post("/v1/billing/paystack/webhook", content=raw, headers={"Paystack-Signature": stale}).status_code == 401
+    fresh = f"t={now},v1=whk_1:{paystack_sig.sign(raw, 'whsec_test_1', now)}"
+    assert client.post("/v1/billing/paystack/webhook", content=raw, headers={"Paystack-Signature": fresh}).status_code == 200
+    assert client.get(f"/v1/workspaces/{ws}/billing", headers=_h(token)).json()["plan"]["code"] == "starter"
 
 
 def test_wrong_amount_or_currency_does_not_upgrade(client: TestClient, monkeypatch: pytest.MonkeyPatch) -> None:

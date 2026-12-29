@@ -34,10 +34,14 @@ from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional
 
 from src.bi_agent.accounts import AccountError, ControlPlane, User
+from src.bi_agent import paystack_sig
 
 PAYSTACK_API = "https://api.paystack.co"
 PERIOD_SECONDS = 30 * 24 * 3600
 GRACE_SECONDS = 3 * 24 * 3600
+# Months paid at once, and how many months' price that costs: a year is ten months' price.
+TERMS = {1: 1, 3: 3, 12: 10}
+REMIND_DAYS = (7, 3, 1)
 
 
 @dataclass(frozen=True)
@@ -233,7 +237,8 @@ def _paystack(method: str, path: str, body: Optional[Dict[str, Any]] = None) -> 
     return payload.get("data") or {}
 
 
-def start_checkout(control: ControlPlane, user: User, workspace_id: str, plan_code: str, callback_url: str) -> Dict[str, Any]:
+def start_checkout(control: ControlPlane, user: User, workspace_id: str, plan_code: str, callback_url: str,
+                   months: int = 1) -> Dict[str, Any]:
     if not payments_enabled():
         raise AccountError("Payments aren't set up on this server yet.", 503)
     catalogue = plans()
@@ -241,16 +246,18 @@ def start_checkout(control: ControlPlane, user: User, workspace_id: str, plan_co
         raise AccountError("Choose a paid plan.", 422)
     if not user.email_verified:
         raise AccountError("Confirm your email before paying, so receipts reach you.", 403)
+    if months not in TERMS:
+        raise AccountError("Pay for 1, 3 or 12 months.", 422)
     plan = catalogue[plan_code]
     reference = "bia_" + secrets.token_hex(12)
-    amount_kobo = plan.price_ngn * 100
+    amount_kobo = plan.price_ngn * 100 * TERMS[months]
     with control._conn() as conn:
         conn.execute(
-            "INSERT INTO payments (reference, workspace_id, plan, amount_kobo, status, created_by, created_at) "
-            "VALUES (?, ?, ?, ?, 'pending', ?, ?)",
-            (reference, workspace_id, plan_code, amount_kobo, user.id, time.time()),
+            "INSERT INTO payments (reference, workspace_id, plan, amount_kobo, status, created_by, created_at, months) "
+            "VALUES (?, ?, ?, ?, 'pending', ?, ?, ?)",
+            (reference, workspace_id, plan_code, amount_kobo, user.id, time.time(), months),
         )
-        control._audit(conn, "billing.checkout", user.id, workspace_id, f"{plan_code} {reference}")
+        control._audit(conn, "billing.checkout", user.id, workspace_id, f"{plan_code} x{months} {reference}")
     data = _paystack(
         "POST",
         "/transaction/initialize",
@@ -260,7 +267,7 @@ def start_checkout(control: ControlPlane, user: User, workspace_id: str, plan_co
             "currency": "NGN",
             "reference": reference,
             "callback_url": callback_url,
-            "metadata": {"workspace_id": workspace_id, "plan": plan_code},
+            "metadata": {"workspace_id": workspace_id, "plan": plan_code, "months": months},
         },
     )
     url = str(data.get("authorization_url", ""))
@@ -286,7 +293,7 @@ def _apply_payment(control: ControlPlane, reference: str, amount: int, currency:
             )
             return False
         conn.execute("UPDATE payments SET status = 'paid', paid_at = ? WHERE reference = ?", (time.time(), reference))
-        end = _extend(conn, row["workspace_id"], row["plan"], PERIOD_SECONDS, "paystack")
+        end = _extend(conn, row["workspace_id"], row["plan"], PERIOD_SECONDS * int(row["months"] or 1), "paystack")
         control._audit(
             conn, "billing.paid", row["created_by"], row["workspace_id"],
             f"{row['plan']} {reference} until {datetime.fromtimestamp(end, tz=timezone.utc):%Y-%m-%d}",
@@ -294,17 +301,20 @@ def _apply_payment(control: ControlPlane, reference: str, amount: int, currency:
     return True
 
 
-def verify_signature(raw_body: bytes, signature: str) -> bool:
-    secret = os.getenv("BI_AGENT_PAYSTACK_SECRET_KEY", "")
-    if not secret or not signature:
-        return False
-    expected = hmac.new(secret.encode(), raw_body, hashlib.sha512).hexdigest()
-    return hmac.compare_digest(expected, signature)
+def verify_signature(raw_body: bytes, signature: str, new_signature: str = "") -> bool:
+    """The newer timed Paystack-Signature (webhook signing secret) or the older x-paystack-signature."""
+    return paystack_sig.verify(
+        raw_body,
+        new_header=new_signature,
+        legacy_header=signature,
+        webhook_secret=os.getenv("BI_AGENT_PAYSTACK_WEBHOOK_SECRET", ""),
+        secret_key=os.getenv("BI_AGENT_PAYSTACK_SECRET_KEY", ""),
+    )
 
 
-def handle_webhook(control: ControlPlane, raw_body: bytes, signature: str) -> bool:
+def handle_webhook(control: ControlPlane, raw_body: bytes, signature: str, new_signature: str = "") -> bool:
     """Returns False when the signature is wrong. Unknown events are accepted and ignored."""
-    if not verify_signature(raw_body, signature):
+    if not verify_signature(raw_body, signature, new_signature):
         return False
     try:
         event = json.loads(raw_body)
@@ -353,13 +363,77 @@ def status(control: ControlPlane, workspace_id: str, include_payments: bool = Fa
         "enforced": enforcing(),
         "payments_enabled": payments_enabled(),
         "plans": [p.to_dict() for p in plans().values()],
+        "terms": [{"months": m, "pay_for_months": n} for m, n in TERMS.items()],
     }
     if include_payments:
         with control._conn() as conn:
             rows = conn.execute(
-                "SELECT reference, plan, amount_kobo, status, created_at, paid_at FROM payments "
+                "SELECT reference, plan, amount_kobo, months, status, created_at, paid_at FROM payments "
                 "WHERE workspace_id = ? ORDER BY created_at DESC LIMIT 50",
                 (workspace_id,),
             ).fetchall()
         out["payments"] = [dict(r) for r in rows]
     return out
+
+
+# ---- Reminders before a paid period ends ------------------------------------------------
+
+
+def _owners(control: ControlPlane, workspace_id: str) -> List[str]:
+    return [m["email"] for m in control.members(workspace_id) if m.get("role") == "owner"]
+
+
+def send_renewal_reminders(control: ControlPlane, now: Optional[float] = None) -> int:
+    """Email owners 7, 3 and 1 days before a paid period ends, and once when the plan has stopped.
+
+    Plans are paid ahead, not charged automatically, so without these an owner finds out when
+    questions stop working. Each reminder goes once per period; paying again starts a new period.
+    """
+    from src.bi_agent import mail  # mail imports accounts; keep billing importable on its own
+
+    now = time.time() if now is None else now
+    sent = 0
+    with control._conn() as conn:
+        rows = conn.execute(
+            "SELECT s.workspace_id, s.plan, s.current_period_end, w.name FROM subscriptions s "
+            "JOIN workspaces w ON w.id = s.workspace_id WHERE s.plan != 'free' AND s.current_period_end IS NOT NULL"
+        ).fetchall()
+    catalogue = plans()
+    for row in rows:
+        end = float(row["current_period_end"])
+        left = end - now
+        if left > 0:
+            days = int(-(-left // 86400))  # whole days, rounded up
+            if days > max(REMIND_DAYS):
+                continue
+            # The nearest step only: 2 days left sends the 3-day reminder once, not the 7-day one too.
+            kind = f"{min(d for d in REMIND_DAYS if days <= d)}d"
+        elif now > end + GRACE_SECONDS:
+            kind, days = "ended", 0
+        else:
+            continue
+        with control._conn() as conn:
+            done = conn.execute(
+                "INSERT OR IGNORE INTO reminders_sent (workspace_id, period_end, kind, sent_at) VALUES (?, ?, ?, ?)",
+                (row["workspace_id"], end, kind, now),
+            ).rowcount
+        if not done:
+            continue
+        plan_name = catalogue[row["plan"]].name if row["plan"] in catalogue else row["plan"]
+        when = datetime.fromtimestamp(end, tz=timezone.utc).strftime("%d %B %Y")
+        if kind == "ended":
+            subject = f"{row['name']}: your {plan_name} plan has stopped"
+            body = (f"The {plan_name} plan for {row['name']} ended on {when}, and the workspace is now on the free plan. "
+                    "Your data is still there. Pay for any plan on the Plan and billing page to carry on where you left off.")
+        else:
+            n = days  # the real count, which can be below the step that triggered it
+            subject = f"{row['name']}: your {plan_name} plan ends in {n} day{'s' if n != 1 else ''}"
+            body = (f"The {plan_name} plan for {row['name']} is paid up to {when}. Plans don't renew by themselves, "
+                    "so pay for the next month (or 3 or 12 months; a year costs ten months) on the Plan and billing page "
+                    "to keep it running. If you'd rather stop, there's nothing to do: the workspace moves to the free plan "
+                    f"{GRACE_SECONDS // 86400} days after the end date and your data stays.")
+        link = f"{mail.public_url()}/app/#/billing"
+        for email in _owners(control, row["workspace_id"]):
+            mail.enqueue(control, email, subject, f"{body}\n\n{link}\n\n{mail.APP_NAME}", send_now=False)
+            sent += 1
+    return sent

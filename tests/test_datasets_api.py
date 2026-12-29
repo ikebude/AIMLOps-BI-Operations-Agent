@@ -224,11 +224,11 @@ def test_bank_style_export_with_account_lines_on_top_reads_cleanly(client: TestC
     assert any("line 4" in n for n in r.json()["notes"])
     defs = client.get(f"/v1/workspaces/{ws}/definitions", headers=_h(token)).json()
     t = defs["tables"]["sales"]
-    assert t["date_column"] == "date" and t["latest_date"] == "2025-01-06"
+    assert t["date_column"] == "date_" and t["latest_date"] == "2025-01-06"  # "date" is a reserved word
     assert "amount" in t["measures"]
     from src.bi_agent.workspaces import workspace_data_dir
 
     with sqlite3.connect(workspace_data_dir(ws) / "retail_ops.db") as conn:
-        got = conn.execute("SELECT customer_phone, amount FROM sales ORDER BY date").fetchall()
+        got = conn.execute("SELECT customer_phone, amount FROM sales ORDER BY date_").fetchall()
     assert got == [("+2348031234567", 15000.0), ("+2348031234567", 25000.0), ("+2348031234567", -2000.0),
                    ("+2348055555555", 1500.5)]
