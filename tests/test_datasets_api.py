@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import io
+import sqlite3
 from pathlib import Path
 
 import pytest
@@ -72,6 +73,7 @@ def test_csv_upload_cleans_columns_and_types(client: TestClient) -> None:
     assert t["date_column"] == "sale_date" and t["latest_date"] == "2025-03-28"
     assert set(t["measures"]) == {"qty", "amount_ngn"}
     assert set(t["dimensions"]) == {"branch", "product"}  # receipt numbers are identifiers, left out
+    assert t["order_column"] == "receipt_no"  # so "how many sales" counts receipts, not lines
     assert "Lekki" in t["dimensions"]["branch"]["values"]
 
 
@@ -91,9 +93,11 @@ def test_confirmed_definitions_answer_plain_english(client: TestClient) -> None:
     assert r.status_code == 200, r.text
     rows = {row["branch"]: row["total_amount_ngn"] for row in r.json()["rows"]}
     assert rows == {"Lekki": 85000.0, "Ikeja": 4000.0}
+    assert r.json()["data_through"] == "2025-03-28"  # the newest sale in the upload, not today
+    assert "fixed set of rules" in r.json()["method"]
 
     r = client.post("/v1/ask", json={"question": "How many sales in Ikeja?"}, headers=_h(token, ws))
-    assert r.json()["rows"] == [{"row_count": 3}]
+    assert r.json()["rows"] == [{"order_count": 3}]  # counted by receipt number
 
     r = client.post("/v1/ask", json={"question": "qty by month"}, headers=_h(token, ws))
     assert [row["month"] for row in r.json()["rows"]] == ["2025-01", "2025-02", "2025-03"]
@@ -199,3 +203,32 @@ def test_draft_suggests_everyday_words(client: TestClient) -> None:
     # Each word goes to one column only.
     words = [w for kind in ("measures", "dimensions") for e in t[kind].values() for w in e["synonyms"]]
     assert len(words) == len(set(words))
+
+
+def test_bank_style_export_with_account_lines_on_top_reads_cleanly(client: TestClient) -> None:
+    """Nigerian exports often start with account details, write amounts as N15,000 or 25k, and spell phones three ways."""
+    body = (
+        "Account Name: ADA STORES\n"
+        "Statement Period: 01-Jan-2025 to 31-Jan-2025\n"
+        "\n"
+        "Date,Branch,Customer Phone,Amount\n"
+        "03-Jan-2025,Lekki,08031234567,\"N15,000\"\n"
+        "04-Jan-2025,Ikeja,+2348031234567,25k\n"
+        "05-Jan-2025,Lekki,234 803 123 4567,(2000)\n"
+        "06-Jan-2025,Ikeja,08055555555,\"₦1,500.50\"\n"
+    ).encode()
+    token, ws = _signup(client, "ada@b.co")
+    r = _upload_csv(client, token, ws, body=body)
+    assert r.status_code == 201, r.text
+    assert r.json()["rows"] == 4
+    assert any("line 4" in n for n in r.json()["notes"])
+    defs = client.get(f"/v1/workspaces/{ws}/definitions", headers=_h(token)).json()
+    t = defs["tables"]["sales"]
+    assert t["date_column"] == "date" and t["latest_date"] == "2025-01-06"
+    assert "amount" in t["measures"]
+    from src.bi_agent.workspaces import workspace_data_dir
+
+    with sqlite3.connect(workspace_data_dir(ws) / "retail_ops.db") as conn:
+        got = conn.execute("SELECT customer_phone, amount FROM sales ORDER BY date").fetchall()
+    assert got == [("+2348031234567", 15000.0), ("+2348031234567", 25000.0), ("+2348031234567", -2000.0),
+                   ("+2348055555555", 1500.5)]

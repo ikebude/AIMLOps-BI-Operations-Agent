@@ -76,6 +76,15 @@ def test_questions_compile_to_expected_sql(compiler: GenericSemanticCompiler, qu
     assert compiler.compile(question) == expected
 
 
+def test_counts_orders_not_lines_when_there_is_an_order_column() -> None:
+    import copy
+
+    defs = copy.deepcopy(DEFS)
+    defs["tables"]["sales"]["order_column"] = "receipt_no"
+    sql = GenericSemanticCompiler(defs).compile("How many sales in Lekki?")
+    assert sql == "SELECT COUNT(DISTINCT receipt_no) AS order_count FROM sales WHERE branch = 'Lekki'"
+
+
 def test_value_with_quote_is_escaped() -> None:
     defs = {
         "tables": {

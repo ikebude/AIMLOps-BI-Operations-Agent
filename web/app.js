@@ -4,7 +4,7 @@ import { api, session, ApiError } from "./api.js";
 import { chartFor } from "./chart.js";
 
 const root = document.getElementById("root");
-const state = { user: null, workspaces: [], history: [] };
+const state = { user: null, workspaces: [], history: [], uploadNotes: [] };
 
 const currentWorkspace = () => state.workspaces.find((w) => w.id === session.workspace) || state.workspaces[0] || null;
 const isOwner = () => currentWorkspace()?.role === "owner";
@@ -357,6 +357,47 @@ async function weekPage(main, ws) {
     digest.alerts.length
       ? h("ul", {}, digest.alerts.map((a) => h("li", {}, h("span", { class: `badge ${a.severity === "critical" ? "bad" : ""}` }, a.direction), " ", a.note)))
       : h("div", { class: "empty" }, "Nothing unusual in the last 7 days.")));
+  main.append(await closedDaysCard(ws));
+}
+
+// Days alerts leave alone: public holidays, plus days the owner adds (stocktaking, a strike).
+async function closedDaysCard(ws) {
+  const card = h("div", { class: "card" }, h("h2", {}, "Holidays and closed days"),
+    h("p", { class: "small muted" }, "Alerts compare each day with the same weekday in earlier weeks and skip public holidays and the day either side. Add any other day your business was closed or unusual."));
+  let data;
+  try { data = await api("GET", `/v1/workspaces/${ws.id}/holidays`); } catch (err) { card.append(notice("warn", errorText(err))); return card; }
+  const list = h("ul", {});
+  const draw = (days) => {
+    clear(list);
+    if (!days.length) list.append(h("li", { class: "small muted" }, "No days added yet."));
+    for (const d of days) {
+      list.append(h("li", { class: "small" }, `${d.date}: ${d.name} `,
+        isOwner() ? action("Remove", async () => {
+          const res = await api("PUT", `/v1/workspaces/${ws.id}/holidays`, { json: { days: data.yours.filter((x) => x.date !== d.date) } });
+          data.yours = res.yours; draw(data.yours);
+        }, "link") : null));
+    }
+  };
+  draw(data.yours);
+  card.append(list);
+  if (isOwner()) {
+    const dateIn = h("input", { type: "date", id: "closed-date", required: true });
+    const nameIn = h("input", { type: "text", id: "closed-name", maxlength: "60", placeholder: "Stocktaking" });
+    const form = h("form", { class: "row" },
+      h("label", { for: "closed-date" }, "Date"), dateIn, h("label", { for: "closed-name" }, "Reason"), nameIn,
+      h("button", { type: "submit" }, "Add day"));
+    form.addEventListener("submit", async (e) => {
+      e.preventDefault();
+      try {
+        const res = await api("PUT", `/v1/workspaces/${ws.id}/holidays`, { json: { days: [...data.yours, { date: dateIn.value, name: nameIn.value || "Closed" }] } });
+        data.yours = res.yours; draw(data.yours); form.reset();
+      } catch (err) { toast(errorText(err)); }
+    });
+    card.append(form);
+  }
+  const upcoming = data.national.filter((d) => d.date >= new Date().toISOString().slice(0, 10)).slice(0, 4);
+  if (upcoming.length) card.append(h("p", { class: "small muted mt-12" }, `Next public holidays: ${upcoming.map((d) => `${d.name} (${d.date})`).join(", ")}. ${data.note}`));
+  return card;
 }
 
 // ---- plan and billing ------------------------------------------------------------------
@@ -515,6 +556,8 @@ function answerCard(res) {
     if (chart) card.append(chart);
   }
   if (rows.length) card.append(resultTable(cols, rows));
+  if (res.data_through) card.append(h("p", { class: "small mt-10" }, `Your data runs up to ${res.data_through}.`));
+  if (res.method) card.append(h("p", { class: "muted small" }, res.method));
   card.append(h("p", { class: "muted small mt-10" }, `${rows.length} row${rows.length === 1 ? "" : "s"} · ${fmt(res.latency_ms)} ms`), sqlBlock(res.sql));
   return card;
 }
@@ -551,6 +594,7 @@ async function dataPage(main, ws) {
       try {
         const res = await api("PUT", `/v1/workspaces/${ws.id}/datasets/${encodeURIComponent(name)}`, { body: file, headers: { "Content-Type": type } });
         toast(`${res.table}: ${fmt(res.rows)} rows loaded. Check the column meanings next.`);
+        state.uploadNotes = res.notes || [];
         window.location.hash = "#/definitions";
       } catch (err) {
         clear(status).appendChild(notice("bad", errorText(err)));
@@ -616,6 +660,10 @@ async function definitionsPage(main, ws) {
   const statusBadge = defs.status === "confirmed" ? h("span", { class: "badge ok" }, "Confirmed")
     : defs.status === "draft" ? h("span", { class: "badge warn" }, "Draft, not used yet") : h("span", { class: "badge" }, "Nothing yet");
   main.append(pageHead("Column meanings", "Tell the agent which columns are amounts, which are categories and which is the date. Questions use these only after you confirm them.", statusBadge));
+  if (state.uploadNotes.length) {
+    main.append(...state.uploadNotes.map((n) => notice("warn", n)));
+    state.uploadNotes = [];
+  }
 
   const tables = Object.entries(defs.tables || {});
   if (!tables.length) {
@@ -646,6 +694,12 @@ async function definitionsPage(main, ws) {
       h("h2", {}, name), h("p", { class: "muted small" }, `${fmt(t.rows)} rows${t.date_column ? ` · date column: ${t.date_column} · latest date ${t.latest_date}` : " · no date column"}`),
       h("h3", { class: "mt-12" }, "Amounts"),
       measureRows.length ? h("div", { class: "table-wrap" }, h("table", {}, h("thead", {}, h("tr", {}, h("th", {}, "Column"), h("th", {}, "Label"), h("th", {}, "How to add up"), h("th", {}, "Other words people use (comma separated)"), h("th", {}, ""))), h("tbody", {}, measureRows))) : h("p", { class: "muted small" }, "No amount columns found."),
+      h("h3", { class: "mt-16" }, "Orders"),
+      h("div", { class: "row" }, h("label", { for: `order-${name}` }, "Order or receipt number column"),
+        h("select", { id: `order-${name}`, disabled: !owner, onchange: (e) => { et.order_column = e.target.value || null; } },
+          h("option", { value: "", selected: !et.order_column }, "None: count each line"),
+          (t.columns || [et.order_column].filter(Boolean)).map((c) => h("option", { value: c, selected: et.order_column === c }, c)))),
+      h("p", { class: "muted small" }, "With one, \"how many sales\" counts receipts, so a receipt with three items is one sale."),
       h("h3", { class: "mt-16" }, "Categories"),
       dimRows.length ? h("div", { class: "table-wrap" }, h("table", {}, h("thead", {}, h("tr", {}, h("th", {}, "Column"), h("th", {}, "Label"), h("th", {}, "Values"), h("th", {}, "Other words people use (comma separated)"), h("th", {}, ""))), h("tbody", {}, dimRows))) : h("p", { class: "muted small" }, "No category columns found.")));
   }

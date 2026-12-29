@@ -338,6 +338,10 @@ class GenericSemanticCompiler:
                 agg = "avg"
             value_sql = f"{AGG_SQL[agg]}({m_entry['column']})"
             value_name = f"{agg}_{m_key}" if agg != "sum" else f"total_{m_key}"
+        elif wants_count and t.get("order_column"):
+            # One receipt with three lines is one sale.
+            value_sql = f"COUNT(DISTINCT {t['order_column']})"
+            value_name = "order_count"
         elif wants_count:
             value_sql = "COUNT(*)"
             value_name = "row_count"

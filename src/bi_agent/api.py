@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 import os
+import re
 import secrets
+import sqlite3
+from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional
 
 from dataclasses import dataclass
@@ -23,7 +26,7 @@ from src.bi_agent.accounts import (
     AccountError,
     User,
 )
-from src.bi_agent import billing, datasets, mail, own_monitor, ratelimit, sheets
+from src.bi_agent import billing, datasets, holidays, mail, own_monitor, ratelimit, sheets
 from src.bi_agent.bodylimit import BodySizeLimit
 from src.bi_agent.datasets import DatasetError
 from src.bi_agent.engine import BIOperationsEngine
@@ -237,6 +240,10 @@ class AskResponse(BaseModel):
     guard_reason: Optional[str] = None
     provider: str
     cost_usd: Optional[float] = None  # None: LLM provider, cost not metered
+    # The newest date in the data the answer used, and one plain line on how it was worked out,
+    # so nobody reads "this month" as today's figures when the last upload was weeks ago.
+    data_through: Optional[str] = None
+    method: Optional[str] = None
 
 
 @app.get("/health")
@@ -261,8 +268,37 @@ def ask_question(
         raise HTTPException(status_code=400, detail="Question must not be empty.")
     if ctx.workspace_id:
         billing.count_question(get_control_plane(), ctx.workspace_id)
-    _, engine, _ = _components_for(ctx)
-    return engine.ask(payload.question)
+    db, engine, _ = _components_for(ctx)
+    result = engine.ask(payload.question)
+    if result.get("sql"):
+        result.update(_answer_context(ctx, db, result))
+    return result
+
+
+_DEMO_DATES = {"daily_sales": "sale_date"}
+
+
+def _answer_context(ctx: DataContext, db: RetailDatabase, result: Dict[str, Any]) -> Dict[str, Any]:
+    own = _own_definitions(ctx)
+    dated = ({t: d["date_column"] for t, d in own["tables"].items() if d.get("date_column")} if own else _DEMO_DATES)
+    sql = str(result["sql"])
+    used = [t for t in dated if re.search(rf"\b{re.escape(t)}\b", sql)]
+    latest: Optional[str] = None
+    for table in used:
+        try:
+            _, rows = db.execute_query(f"SELECT MAX({dated[table]}) AS d FROM {table}")
+        except Exception:  # noqa: BLE001 - a missing date never blocks the answer
+            continue
+        value = rows[0].get("d") if rows else None
+        if value and (latest is None or str(value) > latest):
+            latest = str(value)[:10]
+    names = ", ".join(used) or "your data"
+    if result.get("provider") == "semantic_compiler":
+        method = f"Worked out from {names} with a fixed set of rules; 'Show the SQL' has the exact query."
+    else:
+        method = (f"The query was written by an AI model ({result.get('provider')}) from your question and column names, "
+                  f"then checked by the safety guard before it ran on {names}.")
+    return {"data_through": latest, "method": method}
 
 
 @app.get("/v1/kpis/anomalies")
@@ -655,6 +691,11 @@ def _ingest(
     defs = datasets.update_definitions_after_load(data_dir, db_file, stored["table"], types)
     get_runtime().invalidate(workspace_id)
     stored["definitions_status"] = defs["status"]
+    notes = list(typed.attrs.get("notes") or [])
+    header_row = int(frame.attrs.get("header_row") or 0)
+    if header_row:
+        notes.insert(0, f"The table starts on line {header_row + 1}; the lines above it (account details) were skipped.")
+    stored["notes"] = notes
     return stored
 
 
@@ -716,8 +757,14 @@ def delete_demo_data(workspace_id: str, user: User = Depends(require_user)) -> D
 @app.get("/v1/workspaces/{workspace_id}/definitions")
 def get_definitions(workspace_id: str, user: User = Depends(require_user)) -> Dict[str, Any]:
     _member_role(user, workspace_id)
-    data_dir, _ = _workspace_files(workspace_id)
-    return datasets.load_definitions(data_dir)
+    data_dir, db_file = _workspace_files(workspace_id)
+    defs = datasets.load_definitions(data_dir)
+    for table, t in (defs.get("tables") or {}).items():
+        try:  # the column list lets the page offer an order-number column
+            t["columns"] = [c["name"] for c in datasets.table_columns(db_file, table)]
+        except (DatasetError, sqlite3.Error):
+            t["columns"] = []
+    return defs
 
 
 @app.put("/v1/workspaces/{workspace_id}/definitions")
@@ -740,6 +787,41 @@ def confirm_definitions(workspace_id: str, user: User = Depends(require_user)) -
     get_runtime().invalidate(workspace_id)
     get_control_plane().log(user, workspace_id, "definitions.confirm", None)
     return defs
+
+
+class HolidayDay(BaseModel):
+    date: str = Field(..., max_length=10, description="YYYY-MM-DD")
+    name: str = Field("Closed", max_length=60)
+
+
+class HolidayList(BaseModel):
+    days: List[HolidayDay] = Field(default_factory=list, max_length=holidays.MAX_EXTRA)
+
+
+@app.get("/v1/workspaces/{workspace_id}/holidays")
+def get_holidays(workspace_id: str, user: User = Depends(require_user)) -> Dict[str, Any]:
+    """Days alerts leave alone: Nigerian public holidays plus the days this workspace added."""
+    _member_role(user, workspace_id)
+    data_dir, _ = _workspace_files(workspace_id)
+    year = datetime.now(timezone.utc).year
+    national = holidays.national([year, year + 1])
+    return {
+        "yours": holidays.load_extra(data_dir),
+        "national": [{"date": d.isoformat(), "name": n} for d, n in sorted(national.items())],
+        "note": "Muslim holiday dates are the expected ones; add any day the Government declares.",
+    }
+
+
+@app.put("/v1/workspaces/{workspace_id}/holidays")
+def put_holidays(workspace_id: str, payload: HolidayList, user: User = Depends(require_user)) -> Dict[str, Any]:
+    require_owner(workspace_id, user)
+    data_dir, _ = _workspace_files(workspace_id)
+    try:
+        saved = holidays.save_extra(data_dir, [d.model_dump() for d in payload.days])
+    except ValueError:
+        raise HTTPException(status_code=400, detail="Write each date as YYYY-MM-DD, for example 2027-03-10.")
+    get_control_plane().log(user, workspace_id, "holidays.edit", f"{len(saved)} days")
+    return {"yours": saved}
 
 
 class SheetImport(BaseModel):
